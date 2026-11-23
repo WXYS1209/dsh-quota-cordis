@@ -36,6 +36,24 @@ dsh plugin --profile desktop add /path/to/checkout
 - **输入框摘要**：当前提供商的紧凑状态与向上展开的浮层。
 - **Agent 工具**：`provider_quota`、`quota_color_settings`、`provider_company_rules`。
 
+## 截图
+
+**额度** —— 按提供商汇总余额与订阅窗口。
+
+<img src="https://raw.githubusercontent.com/WXYS1209/dsh-quota-cordis/main/assets/readme/zh/quotas.png" alt="额度面板：按提供商汇总卡片与剩余百分比" width="760">
+
+**模型** —— 提供商归组、路由管理与模型目录。
+
+<img src="https://raw.githubusercontent.com/WXYS1209/dsh-quota-cordis/main/assets/readme/zh/models.png" alt="模型页：提供商列表与路由数量" width="760">
+
+**底部栏** —— 输入区里的当前提供商额度摘要。
+
+<img src="https://raw.githubusercontent.com/WXYS1209/dsh-quota-cordis/main/assets/readme/zh/bottom-bar.png" alt="底部栏显示当前提供商的五小时、周限、月度窗口" width="760">
+
+**额度详情** —— 向上弹出的面板，含每个窗口的用量与重置时间。
+
+<img src="https://raw.githubusercontent.com/WXYS1209/dsh-quota-cordis/main/assets/readme/zh/composer-popup.png" alt="额度详情弹层：五小时、周限、月度窗口与重置时间" width="760">
+
 ## 提供商支持
 
 | 提供商 | 展示内容 | 状态 |

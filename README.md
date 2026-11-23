@@ -36,6 +36,24 @@ The settings page is titled **DSH Quota+**, with **Models**, **Quotas** and **Se
 - **Composer summary:** compact current-provider status with an upward popup.
 - **Agent tools:** `provider_quota`, `quota_color_settings` and `provider_company_rules`.
 
+## Screenshots
+
+**Quotas** — provider cards with balances and subscription windows.
+
+<img src="https://raw.githubusercontent.com/WXYS1209/dsh-quota-cordis/main/assets/readme/en/quotas.png" alt="Quotas dashboard with provider cards and remaining percentages" width="760">
+
+**Models** — provider grouping, route management and model catalogs.
+
+<img src="https://raw.githubusercontent.com/WXYS1209/dsh-quota-cordis/main/assets/readme/en/models.png" alt="Models tab listing providers with route counts" width="760">
+
+**Composer summary** — the current provider's windows in the composer bar.
+
+<img src="https://raw.githubusercontent.com/WXYS1209/dsh-quota-cordis/main/assets/readme/en/bottom-bar.png" alt="Composer bar showing the current provider's 5-hour, weekly and monthly windows" width="760">
+
+**Quota details** — the upward popup with per-window usage and reset times.
+
+<img src="https://raw.githubusercontent.com/WXYS1209/dsh-quota-cordis/main/assets/readme/en/composer-popup.png" alt="Quota details popup listing 5-hour, weekly and monthly windows with reset times" width="760">
+
 ## Provider support
 
 | Provider | Display | Status |
