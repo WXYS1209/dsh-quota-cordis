@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
 const pure = source.split('// BEGIN PURE LAYOUT')[1].split('// END PURE LAYOUT')[0];
-const requestDiscovery = vm.runInNewContext(`${pure}\nrequestProviderModelDiscovery`, { URL });
+const { requestProviderModelDiscovery: requestDiscovery, readRetainedProviderModels, requestProviderCatalogPreparation } = vm.runInNewContext(`${pure}\n({ requestProviderModelDiscovery, readRetainedProviderModels, requestProviderCatalogPreparation })`, { URL });
 const baseURI = 'https://dsh.example.test/custom-prefix/';
 const csrf = 'a'.repeat(43);
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -21,13 +21,13 @@ function fixture(reply, { settings = () => json({ csrf }) } = {}) {
   return { calls, controller, run: (request = {}) => requestDiscovery(baseURI, fetcher, 'llm-test', request, controller.signal) };
 }
 
-test('settings CSRF and discovery POST share the real abort signal and preserve the GUI base path', async () => {
+test('catalog CSRF and discovery POST share the real abort signal and preserve the GUI base path', async () => {
   const model = { id: 'next-release', name: 'Next release' };
   const harness = fixture(() => json({ source: 'live', scope: 'credential', models: [model] }));
   const result = await harness.run({ provider: 'custom', api: 'openai-responses', baseURL: 'https://models.example.test', apiKey: 'temporary-test-key', endpointChanged: true, headers: { extra: 'not allowed' }, extra: 'not allowed' });
   assert.deepEqual(plain(result), { kind: 'found', source: 'live', scope: 'credential', models: [model], reason: null });
   assert.deepEqual(harness.calls.map(({ url, init }) => [url, init.method]), [
-    [baseURI + 'api/provider-quota-settings', 'GET'],
+    [baseURI + 'api/provider-quota-model-catalog', 'GET'],
     [baseURI + 'api/provider-quota-model-discovery', 'POST'],
   ]);
   for (const { init } of harness.calls) {
@@ -118,4 +118,82 @@ test('the Fetch button describes temporary-key destination before the dialog is 
   assert.ok(help > 0 && help < source.indexOf('discoveryOpen ? h(ProviderDiscoveryDialog'));
   assert.ok(source.includes('A temporary key is sent to the API address you enter'));
   assert.ok(source.includes('临时 Key 会发送到所填 API 地址'));
+});
+
+
+test('only explicit installed retention metadata represents the inherited catalog', async () => {
+  const models = [{ id: 'platform-only' }];
+  const baseline = ['installed-not-listed', 'installed-other'];
+  const live = fixture(() => json({ source: 'live', models, retainModelIds: baseline }));
+  assert.deepEqual(plain(await live.run()), { kind: 'found', source: 'live', scope: null, reason: null, models, retainModelIds: baseline });
+  for (const invalid of [undefined, [], ['one', 'one'], ['one', 2], [' suspicious '], [{ id: 'not-an-id' }]]) {
+    const h = fixture(() => json({ source: 'dsh-catalog', models, retainModelIds: invalid }));
+    assert.equal(Object.hasOwn(await h.run(), 'retainModelIds'), false);
+  }
+});
+
+test('retention bootstrap asks only for one provider; missing or malformed IDs are not an empty catalog', async () => {
+  const ids = ['native-one', 'native/two'];
+  const controller = new AbortController();
+  for (const retainModelIds of [ids, undefined, [], ['native-one', 'native-one']]) {
+    const calls = [];
+    const result = await readRetainedProviderModels(baseURI, async (url, init) => {
+      calls.push([String(url), init]);
+      return json({ csrf, retainModelIds, ignored: { private: 'should not escape' } });
+    }, 'openai', controller.signal);
+    assert.deepEqual(plain(result), retainModelIds === ids ? ids : null);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], baseURI + 'api/provider-quota-model-catalog?provider=openai');
+    assert.equal(calls[0][1].method, 'GET');
+    assert.equal(calls[0][1].body, undefined);
+    assert.equal(calls[0][1].signal, controller.signal);
+  }
+});
+
+test('targeted preparation posts only provider and exact IDs, and accepts only a verified subset', async () => {
+  const ids = ['needed-one', 'needed-two'];
+  for (const [reply, expected] of [
+    [json({ resolvedModelIds: ['needed-two'] }), ['needed-two']],
+    [json({ resolvedModelIds: ['extra-model', 'needed-two'] }), []],
+    [json({ resolvedModelIds: ['needed-two', 'needed-two'] }), []],
+    [json({ resolvedModelIds: ['needed-two'] }, 409), []],
+  ]) {
+    const controller = new AbortController();
+    const calls = [];
+    const result = await requestProviderCatalogPreparation(baseURI, async (url, init) => {
+      calls.push([String(url), init]);
+      return calls.length === 1 ? json({ csrf }) : reply;
+    }, 'openai', ids, controller.signal);
+    assert.deepEqual(plain(result), expected);
+    assert.deepEqual(calls.map(([url, init]) => [url, init.method]), [
+      [baseURI + 'api/provider-quota-model-catalog', 'GET'], [baseURI + 'api/provider-quota-model-catalog/action', 'POST'],
+    ]);
+    assert.deepEqual(JSON.parse(calls[1][1].body), { provider: 'openai', modelIds: ids });
+    assert.equal(calls[1][1].headers['X-Quota-Settings-CSRF'], csrf);
+    assert.equal(calls[1][1].signal, controller.signal);
+  }
+  for (const modelIds of [[], ['slash/model'], Array.from({ length: 33 }, (_, i) => `model-${i}`)]) {
+    let requested = false;
+    const result = await requestProviderCatalogPreparation(baseURI, async () => { requested = true; }, 'openai', modelIds, new AbortController().signal);
+    assert.deepEqual(plain(result), []);
+    assert.equal(requested, false);
+  }
+});
+
+test('saved Go picker verification uses advertised IDs, not prepared catalog IDs', async () => {
+  const modelIds = ['minimax-m4', 'minimax-m3'];
+  for (const [reply, expected] of [
+    [{ visibleModelIds: ['minimax-m3'] }, ['minimax-m3']],
+    [{ resolvedModelIds: modelIds }, []],
+    [{ visibleModelIds: ['unrequested'] }, []],
+  ]) {
+    let calls = 0;
+    const result = await requestProviderCatalogPreparation(baseURI, async (url, init) => {
+      if (++calls === 1) return json({ csrf });
+      assert.equal(String(url), baseURI + 'api/provider-quota-model-catalog/action');
+      assert.deepEqual(JSON.parse(init.body), { provider: 'opencode-go', modelIds, action: 'verify' });
+      return json(reply);
+    }, 'opencode-go', modelIds, new AbortController().signal, true);
+    assert.deepEqual(plain(result), expected);
+  }
 });

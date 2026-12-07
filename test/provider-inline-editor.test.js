@@ -5,7 +5,8 @@ import vm from 'node:vm';
 
 const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
 const pure = source.split('// BEGIN PURE LAYOUT')[1]?.split('// END PURE LAYOUT')[0];
-const { providerEditorCompany, providerRetryPolicyBranches, providerRetryPolicyOperations, providerCredentialPlaceholder } = vm.runInNewContext(`${pure}\n({providerEditorCompany,providerRetryPolicyBranches,providerRetryPolicyOperations,providerCredentialPlaceholder})`, { URL });
+const { providerEditorCompany, providerRetryPolicyBranches, providerRetryPolicyOperations, providerCredentialPlaceholder, isBundledProviderCatalog,
+  isStockProviderCatalog, hasProviderModelOverrides, inheritedProviderModelSources, addedProviderModelIds, providerSettingsRefusal, writeProviderWithCatalog } = vm.runInNewContext(`${pure}\n({providerEditorCompany,providerRetryPolicyBranches,providerRetryPolicyOperations,providerCredentialPlaceholder,isBundledProviderCatalog,isStockProviderCatalog,hasProviderModelOverrides,inheritedProviderModelSources,addedProviderModelIds,providerSettingsRefusal,writeProviderWithCatalog})`, { URL });
 const normal = { dict: { mode: { value: 'normal' }, maxRetries: {}, retryableCodes: {}, backoff: {} } };
 const always = { dict: { mode: { value: 'always' }, backoff: {} } };
 const retryNode = { list: [normal, always] };
@@ -54,9 +55,9 @@ test('address, retry selector and model catalog live inside one custom-settings 
   assert.ok(fold.includes('providerManagerRetryPolicy'));
   assert.ok(fold.includes("className: 'pq-manager-model-section'"));
   assert.ok(source.includes('.pq-manager-inline-editor .pq-manager-model-list{display:flex;flex-direction:column;gap:8px}'), 'model rows stay full-width in one vertical list, not the legacy multi-column grid');
-  assert.ok(fold.includes('onClick: useDefaultCatalog ? customizeCatalog : restoreCatalog'));
+  assert.ok(fold.includes('onClick: useDefaultCatalog ? () => { void customizeCatalog(); } : restoreCatalog'));
   assert.ok(fold.includes("t(discoveryBusy ? 'providerManagerUiDiscovering' : 'providerManagerFetchModels')"));
-  assert.ok(editor.includes('if (urlInvalid || modelFailure) setConnectionOpen(true)'));
+  assert.ok(editor.includes('if (urlInvalid || modelFailure || unknownCatalogModels.length) setConnectionOpen(true)'));
   assert.ok(source.includes("providerManagerConnectionSettings: '自定义设置'"));
 });
 
@@ -118,7 +119,7 @@ test('normal selection preserves existing backoff and omitted-mode user fields w
   assert.ok(editor.includes('schema.getPath(openedNamespace.user'));
   assert.ok(editor.includes('schema.getPath(namespace.base'));
   assert.ok(editor.includes('if (retryTouched && retryNode !== undefined) ops.push(...providerRetryPolicyOperations'));
-  assert.ok(editor.includes('manager.writeSettings(namespaceId, ops, openedRevision.current)'));
+  assert.ok(editor.includes('manager.writeSettings(namespaceId, ops, revision, catalogTarget)'));
   assert.ok(editor.includes('providerManagerRetryAlwaysHint'));
 });
 
@@ -132,4 +133,86 @@ test('ordering is UID-based and keyboard-accessible, and filtering cannot silent
   assert.ok(editor.includes("fieldRef('order')"));
   assert.ok(editor.includes("h(ProviderModelIcon, { name: 'trash' })"));
   assert.ok(editor.includes("h(ProviderModelIcon, { name: expanded ? 'down' : 'right' })"));
+});
+
+
+const stockEntry = Object.freeze({ provider: 'openai', settingsNs: 'llm-pi-ai', declared: false });
+const stockPath = ['providers', 'openai'];
+const stockModelsPath = [...stockPath, 'models'];
+
+test('implicit stock models require the complete installed IDs, not platform candidates or empty arrays', () => {
+  const baseline = ['native-not-in-platform-list', 'shared'];
+  const inherited = Object.freeze([{ id: 'inherited', maxTokens: 200, reasoningEfforts: false, compat: { preserve: true } }]);
+  assert.equal(inheritedProviderModelSources(true, undefined, null), null);
+  assert.equal(inheritedProviderModelSources(true, [], []), null);
+  assert.deepEqual(normalize(inheritedProviderModelSources(true, [], baseline)), baseline.map(id => ({ id })));
+  assert.equal(inheritedProviderModelSources(true, inherited, baseline), inherited);
+  assert.deepEqual(normalize(inheritedProviderModelSources(false, undefined, null)), []);
+  assert.ok(editor.includes('openedUsesNative ? undefined : inheritedCatalog'), 'an explicit empty pi-ai list still means installed models, even over a narrower base');
+  assert.ok(editor.includes("if (bundledCatalog && target.useDefaultCatalog && !inheritedSources) { setFormError('providerManagerCatalogRetainFailed'); return; }"));
+});
+
+test('catalog preparation eligibility rejects persisted remaps and never clears structural overrides', () => {
+  assert.equal(isBundledProviderCatalog(stockEntry, stockPath), true);
+  assert.equal(isStockProviderCatalog(stockEntry, stockPath, { headers: {}, retryPolicy: { mode: 'always' } }), true);
+  for (const profile of [{ api: 'openai-responses' }, { baseURL: 'https://other.example' }, { headers: { 'x-custom': 'value' } }, { headers: [] }]) {
+    assert.equal(isStockProviderCatalog(stockEntry, stockPath, profile), false);
+  }
+  assert.equal(isStockProviderCatalog({ ...stockEntry, baseURLEnv: ['OPENAI_BASE_URL'] }, stockPath, {}), false);
+  assert.equal(isStockProviderCatalog({ ...stockEntry, declared: true }, stockPath, {}), false);
+  assert.equal(isStockProviderCatalog(stockEntry, ['not-provider', 'openai'], {}), false);
+  assert.equal(hasProviderModelOverrides(undefined, {}, undefined), false);
+  for (const override of [{ native: {} }, { native: { name: 'kept' } }, [], null, 'unexpected']) {
+    assert.equal(hasProviderModelOverrides({}, override), true);
+  }
+  assert.ok(editor.includes('!endpointChanged && !protocolChanged'));
+  assert.ok(editor.includes("if (hasModelOverrides) { setFormError('providerManagerModelOverridesBlock'); return; }"));
+  assert.equal(/op: ['"]unset['"].*overridesPath/.test(editor), false);
+});
+
+test('only new IDs in the exact route model-list operation can trigger preparation', () => {
+  const previous = [{ id: 'one' }, { id: 'two' }, { id: 'removed' }];
+  const ops = [
+    { op: 'set', path: ['providers', 'another', 'models'], value: [{ id: 'unrelated' }] },
+    { op: 'set', path: stockModelsPath, value: [{ id: 'two' }, { id: 'one', name: 'modified' }, { id: 'new' }] },
+  ];
+  assert.deepEqual(normalize(addedProviderModelIds(ops, stockModelsPath, previous)), ['new']);
+  assert.deepEqual(normalize(addedProviderModelIds([{ op: 'unset', path: stockModelsPath }], stockModelsPath, previous)), []);
+  assert.deepEqual(normalize(addedProviderModelIds([{ op: 'set', path: [...stockPath, 'baseURL'], value: 'https://example.test' }], stockModelsPath, previous)), []);
+});
+
+test('classification recognizes only the precise typed DSH refusal for the active route and new model', () => {
+  const result = { code: 'settings/rejected', details: { ns: 'llm-pi-ai' }, message: 'llm-pi-ai: provider "openai" model "new" needs a baseURL; the installed catalog does not describe this route' };
+  const target = { provider: 'openai', modelIds: ['new'] };
+  const classify = error => normalize(providerSettingsRefusal(error, 'llm-pi-ai', target));
+  assert.deepEqual(classify(result), { kind: 'catalog-missing', modelId: 'new' });
+  for (const change of [{ code: 'INVALID_CONFIG' }, { details: {} }, { details: { ns: 'different' } }, { message: result.message + ': PRIVATE-KEY' }, { message: result.message.replace('"openai"', '"other"') }, { message: result.message.replace('"new"', '"another"') }, { message: 'modelOverrides cannot be combined' }]) {
+    assert.deepEqual(classify({ ...result, ...change }), { kind: 'refused' });
+  }
+  assert.deepEqual(classify({ ...result, code: 'settings/conflict' }), { kind: 'conflict' });
+});
+
+test('ordinary native and unknown-but-accepted saves stay local, while known missing IDs prepare exactly', async () => {
+  const calls = [];
+  const write = () => { calls.push('write'); return { kind: 'written' }; };
+  const prepare = (...args) => { calls.push(args); return []; };
+  await writeProviderWithCatalog(write, prepare, 'openai', ['native'], ['native']);
+  await writeProviderWithCatalog(write, prepare, 'openai', ['unknown'], null);
+  await writeProviderWithCatalog(write, prepare, 'openai', ['native', 'new-one', 'new-two'], ['native']);
+  assert.deepEqual(normalize(calls), ['write', 'write', ['openai', ['new-one', 'new-two']], 'write']);
+});
+
+test('a genuine missing-model refusal retries at most once and only for a proven resolution', async () => {
+  for (const [first, resolved, expected] of [
+    [{ kind: 'catalog-missing', modelId: 'new' }, ['new'], ['write', ['openai', ['new']], 'write']],
+    [{ kind: 'catalog-missing', modelId: 'new' }, [], ['write', ['openai', ['new']]]],
+    [{ kind: 'catalog-missing', modelId: 'another' }, ['another'], ['write']],
+    [{ kind: 'conflict' }, ['new'], ['write']],
+    [{ kind: 'refused' }, ['new'], ['write']],
+  ]) {
+    const calls = [];
+    const write = () => { calls.push('write'); return first; };
+    await writeProviderWithCatalog(write, (...args) => { calls.push(args); return resolved; }, 'openai', ['new'], null);
+    assert.deepEqual(normalize(calls), expected);
+  }
 });

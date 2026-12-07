@@ -27,7 +27,7 @@ function fixture(initial, options = {}) {
 }
 
 test('company rule cache declares the rc.3 DomainFacility schema contract and validates records', () => {
-  assert.equal(COMPANY_RULES_DOMAIN_SPEC.name, 'provider-quota-company-rules');
+  assert.equal(COMPANY_RULES_DOMAIN_SPEC.name, 'provider_quota_company_rules');
   assert.equal(COMPANY_RULES_DOMAIN_SPEC.version, 1);
   assert.deepEqual(Object.keys(COMPANY_RULES_DOMAIN_SPEC.tables), ['cache']);
   assert.deepEqual(COMPANY_RULES_DOMAIN_SPEC.tables.cache.valueSchema.parse(envelope()), validateCompanyRulesCache(envelope()));

@@ -42,12 +42,16 @@ export function resolveModelCatalogVersions(installation = process.env.DSH_INSTA
   } catch { return null; }
 }
 
-function compatibleProfile(profile, ids) {
+function compatibleProfile(profile, ids, stockGo = false) {
   if (profile === undefined) return true; // Dormant built-in route.
   if (!record(profile) || profile.baseURL !== undefined || profile.api !== undefined) return false;
   const validModel = model => record(model) && model.baseURL === undefined && model.baseUrl === undefined && model.api === undefined;
+  // A newly configured model may still be waiting for offline restoration.
+  // Its ID does not change the stock Go route's host, and this result is
+  // display-only. Still reject any per-model destination override.
+  const displayModel = id => ids.has(id) || (stockGo && typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(id));
   if (profile.models !== undefined && (!Array.isArray(profile.models) || profile.models.length > 3000
-    || profile.models.some(model => !validModel(model) || !ids.has(model.id))
+    || profile.models.some(model => !validModel(model) || !displayModel(model.id))
     || new Set(profile.models.map(model => model.id)).size !== profile.models.length)) return false;
   if (profile.modelOverrides !== undefined) {
     if (!record(profile.modelOverrides)) return false;
@@ -73,12 +77,23 @@ export function createModelCatalogGrouping(snapshot, versions) {
     if (ids.size !== row.modelIds.length) return nil;
     index.set(provider, { hostname: row.hostname, ids });
   }
-  return (entry, profile) => {
+  // `extraIds` are model ids the running catalog resolves beyond this snapshot, such as
+  // gateway models this plugin injected; the hint stays display-only either way.
+  return (entry, profile, extraIds) => {
     if (entry?.declared !== false || entry.settingsNs !== 'llm-pi-ai' || entry.settingsPath?.length !== 2
       || entry.settingsPath[0] !== 'providers' || entry.settingsPath[1] !== entry.provider || entry.defaultBaseURL !== undefined
-      || (entry.baseURLEnv !== undefined && (!Array.isArray(entry.baseURLEnv) || entry.baseURLEnv.length !== 0)) || entry.error !== undefined) return null;
+      || (entry.baseURLEnv !== undefined && (!Array.isArray(entry.baseURLEnv) || entry.baseURLEnv.length !== 0))) return null;
     const row = index.get(entry.provider);
-    return row && compatibleProfile(profile, row.ids) ? row.hostname : null;
+    if (!row) return null;
+    const stockGo = entry.provider === 'opencode-go' && row.hostname === 'opencode.ai';
+    if (entry.error !== undefined) {
+      // Only ignore the installed adapter's exact per-model missing-catalog diagnostic.
+      // Other errors still block the grouping hint, even for a native route.
+      const miss = stockGo && typeof entry.error === 'string' && /^llm-pi-ai: provider "opencode-go" model "([A-Za-z0-9][A-Za-z0-9._:-]{0,199})" needs (?:an api; the installed catalog does not describe it, so set the route's api to the wire protocol its endpoint speaks|a baseURL; the installed catalog does not describe this route)$/.exec(entry.error);
+      if (!miss || !Array.isArray(profile?.models) || !profile.models.some(model => model?.id === miss[1])) return null;
+    }
+    const ids = extraIds instanceof Set && extraIds.size ? new Set([...row.ids, ...extraIds]) : row.ids;
+    return compatibleProfile(profile, ids, stockGo) ? row.hostname : null;
   };
 }
 

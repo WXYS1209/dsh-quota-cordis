@@ -1,6 +1,6 @@
 {
   "name": "dsh-quota-cordis",
-  "version": "0.7.5",
+  "version": "0.8.0",
   "description": "DSH Quota+ — multi-provider quota and usage dashboard for DeepSeek, GLM / Z.AI, MiniMax, OpenCode and Codex, OpenAI organization spend, and model management that extends DSH's official authorization, model selection and reasoning effort",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/WXYS1209/dsh-quota-cordis.git" },

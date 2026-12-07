@@ -108,3 +108,35 @@ test('Desktop plugin apply serves the grouping from profileContext without a she
     await provided.get('providerQuota')?.dispose();
   }
 });
+
+test('stock OpenCode Go remains grouped while an added model is unresolved, without adopting overrides', async () => {
+  const go = { declared: false, settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'opencode-go'], provider: 'opencode-go' };
+  const opencode = createModelCatalogGrouping({ ...snapshot, providers: {
+    'opencode-go': { hostname: 'opencode.ai', modelIds: ['deepseek-v4-pro'] },
+  } }, versions);
+  const profile = { models: [{ id: 'deepseek-v4-pro' }, { id: 'minimax-m4' }] };
+  const diagnostic = 'llm-pi-ai: provider "opencode-go" model "minimax-m4" needs an api; the installed catalog does not describe it, so set the route\'s api to the wire protocol its endpoint speaks';
+  const row = { ...go, error: diagnostic };
+  const result = await readProviderRouteHosts({ ...fixture([row], { providers: { 'opencode-go': profile } }), catalogGrouping: opencode });
+  assert.equal(result.routes[0].hostname, null, 'the grouping hint must not become a resolved request endpoint');
+  assert.equal(result.routes[0].groupingHostname, 'opencode.ai');
+  assert.equal(opencode(go, profile), 'opencode.ai', 'a lost or still-loading cache does not change the provider identity');
+  assert.equal(opencode({ ...row, error: diagnostic.replace('minimax-m4', 'other-model') }, profile), null);
+  assert.equal(opencode({ ...row, error: 'route rejected' }, profile), null);
+  assert.equal(opencode({ ...row, declared: true }, profile), null);
+  assert.equal(opencode(row, { ...profile, api: 'openai-completions' }), null);
+  assert.equal(opencode(row, { ...profile, baseURL: 'https://relay.example/v1' }), null);
+  assert.equal(opencode(row, { ...profile, headers: { Host: 'relay.example' } }), null);
+  assert.equal(opencode(row, { models: [{ id: 'minimax-m4', baseUrl: 'https://relay.example/v1' }] }), null);
+  assert.equal(opencode(go, { models: [{ id: 'invalid id' }] }), null);
+});
+
+test('a model id the live catalog resolves beyond the snapshot keeps the grouping hint', () => {
+  const profile = { models: [{ id: 'chat-one' }, { id: 'minimax-m4' }] };
+  // The bundled snapshot knows only the shipped models, so an unknown id drops the hint...
+  assert.equal(grouping(entry, profile), null);
+  // ...until the running catalog is known to resolve it.
+  assert.equal(grouping(entry, profile, new Set(['minimax-m4'])), row.hostname);
+  // An id that is neither shipped nor injected still drops the hint.
+  assert.equal(grouping(entry, profile, new Set(['something-else'])), null);
+});

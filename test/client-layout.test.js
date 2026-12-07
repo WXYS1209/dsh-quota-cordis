@@ -519,7 +519,8 @@ test('provider management is an independent top-level tab with focus restoration
   assert.ok(providerManager.includes('returnFocusKeyRef.current = focusKey'));
   assert.ok(providerManager.includes("ref: removeCancelRef"));
   assert.ok(providerManager.includes('removalConfirmationRef.current?.focus({ preventScroll: true })'));
-  assert.ok(providerManager.includes("setNotice('providerManagerSaved')"));
+  assert.ok(providerManager.includes("onSaved: async (notice = 'providerManagerSaved')"));
+  assert.ok(providerManager.includes('setNotice(notice)'));
   assert.ok(providerManager.includes('errorDiagnostic ? h('));
   for (const stage of ['providers', 'directory', 'settings', 'processing']) assert.ok(providerManager.includes(`${stage}: 'providerManagerLoadStage${stage[0].toUpperCase()}${stage.slice(1)}'`));
   assert.ok(providerManager.includes('state.errorCode ?'));
@@ -745,7 +746,7 @@ test('provider manager separates settings from credentials and preserves drafts 
   assert.ok(manager.includes('inspectRemoteOutcome'));
   assert.ok(manager.includes('safeRemoteErrorCodes'));
   assert.ok(manager.includes("readReflectedService('remote.settings').value"));
-  assert.ok(manager.includes("result.error.code === 'settings/conflict' ? 'conflict' : 'refused'"));
+  assert.ok(manager.includes("providerSettingsRefusal(result.error, namespace, catalogTarget)"));
   assert.ok(manager.includes("readReflectedService('remote.credentials').value"));
   assert.equal(manager.includes('context.remote?.llm'), false);
   assert.equal(manager.includes('context.remote.settings'), false);
@@ -761,8 +762,20 @@ test('provider manager separates settings from credentials and preserves drafts 
   assert.ok(editor.includes("typeof currentProfile.apiKeyEnv === 'string' && currentProfile.apiKeyEnv.trim().length"));
   assert.ok(editor.includes('if (typedKey) credentialReferenceCommittedRef.current = true'));
   assert.ok(editor.includes('!canKey && (keylessNativeAuth || !credentialReferenceCommittedRef.current)'));
-  assert.ok(editor.includes('manager.writeSettings(namespaceId, ops, openedRevision.current)'));
-  assert.ok(editor.includes("setFormError(result.kind === 'conflict' ? 'providerManagerConflict' : 'providerManagerSaveFailed')"));
+  assert.ok(editor.includes('manager.writeSettings(namespaceId, ops, revision, catalogTarget)'));
+  assert.ok(editor.includes("setFormError('providerManagerConflict')"));
+  assert.ok(editor.includes("result.kind === 'catalog-missing' ? (canPrepareCatalog ? 'providerManagerSaveCatalogRetry' : 'providerManagerSaveRejectedCatalog')"));
+  assert.equal(/formErrorDetail|result\.message|providerManagerSaveRejectedDetail/.test(editor), false);
+  assert.ok(editor.includes("const unknownCatalogModels = isCustomRoute && !useDefaultCatalog && inheritedCatalogIds.size > 0"));
+  assert.ok(editor.includes("providerManagerUnknownCatalogModels"));
+  assert.ok(editor.includes("providerManagerUnknownCatalogHint"));
+  assert.ok(editor.includes("const routeMetaNeedsConfirm = !isNewCustom && unknownCatalogModels.length > 0"));
+  assert.ok(editor.includes("setRouteMetaConfirmed(event.target.checked)"));
+  assert.ok(editor.includes("routeMetaNeedsConfirm && !routeMetaConfirmed) validationKey = 'providerManagerUnknownCatalogConfirmRequired'"));
+  assert.ok(editor.includes("shouldSetModels && unknownCatalogModels.length && routeMetaConfirmed"));
+  assert.ok(editor.includes("className: 'pq-manager-save-error'"));
+  assert.ok(editor.includes("node.scrollIntoView({ block: 'nearest', behavior: 'smooth' })"));
+  assert.ok(editor.includes("node.focus({ preventScroll: true })"));
   assert.ok(editor.includes('if (!profileCommittedRef.current)'));
   assert.ok(editor.includes('!profileCommittedRef.current && Number.isFinite(openedRevision.current)'));
   assert.ok(editor.includes('const routeTaken = isNewCustom && !profileCommittedRef.current && routeId.length > 0'));
@@ -823,16 +836,16 @@ test('model filtering retains original draft indexes and error actions reveal hi
 test('inherited catalog previews cannot masquerade as the retained custom draft or leak UI keys into saves', () => {
   const editor = source.split('function ProviderManagerEditor({ manager, target, mode, onBack, onSaved })')[1].split('function ProviderSettings')[0];
   assert.ok(editor.includes("schema.getPath(namespace.base, [...path, 'models'])"));
-  assert.ok(editor.includes('useDefaultCatalog && Array.isArray(inheritedCatalog) ? inheritedCatalog.map'));
+  assert.ok(editor.includes('useDefaultCatalog ? (inheritedSources ?? []).map'));
   assert.ok(editor.includes('providerModelDraftRow(model, `inherited-${index}`)'));
   assert.ok(editor.includes('new Set(shownModelRows.map(row => row.id.trim())'));
-  assert.ok(editor.includes('new Set((useDefaultCatalog ? shownModelRows : modelRows).map'));
-  assert.ok(editor.includes('const inheritedBase = useDefaultCatalog ? shownModelRows.map(row => makeModelDraft(row.source)) : null'));
+  assert.ok(editor.includes('new Set((sources ?? modelRows).map'));
+  assert.ok(editor.includes('const inheritedBase = sources?.map(makeModelDraft)'));
   assert.ok(editor.includes('setModelRows(current => [...(inheritedBase ?? current), ...added])'));
   assert.ok(editor.includes('const disabled = editorDisabled || useDefaultCatalog'));
   assert.ok(editor.includes('const nextModels = useDefaultCatalog ? undefined : modelValue'));
   assert.ok(editor.includes("setModelDraftNotice('providerManagerModelDraftNotice')"));
-  assert.ok(editor.includes('manager.writeSettings(namespaceId, ops, openedRevision.current)'));
+  assert.ok(editor.includes('manager.writeSettings(namespaceId, ops, revision, catalogTarget)'));
   assert.ok(editor.includes('manager.storeCredential(keyRef, typedKey)'));
 });
 
@@ -843,7 +856,7 @@ test('discovery search preserves explicit selection and only joins selected unad
   assert.ok(editor.includes('selectedCandidates.has(model.id) && !addedModelIds.has(model.id)'));
   assert.ok(editor.includes('candidates.filter(model => selectedCandidates.has(model.id) && !currentIds.has(model.id))'));
   assert.ok(editor.includes('onChange: event => setCandidateQuery(event.target.value.slice(0, 200))'));
-  assert.ok(editor.includes('disabled: profileDisabled || discoveryBusy || selectedCandidateCount === 0'));
+  assert.ok(editor.includes('disabled: profileDisabled || discoveryBusy || retentionBusy || hasModelOverrides || selectedCandidateCount === 0'));
   assert.ok(source.includes("providerManagerNativeAuthShort: '原生账户授权'"));
   assert.ok(source.includes("providerManagerNativeAuthShort: 'Native account authorization'"));
 });

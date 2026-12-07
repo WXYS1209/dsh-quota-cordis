@@ -3,7 +3,7 @@ import { validateCompanyRulesCache } from './company-rules.js';
 // rc.3 DomainFacility and DomainImpl use valueSchema.parse at the durable
 // boundary. This plain JS schema adapter avoids a second zod/runtime dependency.
 export const COMPANY_RULES_DOMAIN_SPEC = Object.freeze({
-  name: 'provider-quota-company-rules',
+  name: 'provider_quota_company_rules',
   version: 1,
   tables: Object.freeze({ cache: Object.freeze({ valueSchema: Object.freeze({ parse: validateCompanyRulesCache }) }) }),
 });

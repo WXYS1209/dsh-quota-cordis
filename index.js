@@ -6,8 +6,15 @@ import { CompanyDomainAliasSettings, QuotaColorSettings } from './src/quota-sett
 import { readProviderRouteHosts, nativeDeepSeekEndpointEnvironment } from './src/route-hosts.js';
 import { CompanyRulesManager } from './src/company-rules.js';
 import { createCompanyRulesCache } from './src/company-rules-storage.js';
-import { runModelDiscovery } from './src/model-discovery-operation.js';
+import { readInstalledModelCatalog, runModelDiscovery, stockCatalogProfile } from './src/model-discovery-operation.js';
+import { createUpstreamCatalog, UPSTREAM_ROUTES } from './src/upstream-catalog.js';
+import { createUpstreamCatalogCache } from './src/upstream-catalog-storage.js';
 import { loadModelCatalogGrouping } from './src/model-catalog-grouping.js';
+import { createGatewaySync, validateGatewaySyncConfig } from './src/gateway-sync.js';
+import { createGatewaySyncStorage } from './src/gateway-sync-storage.js';
+import { createCatalogInjector } from './src/pi-ai-catalog.js';
+import { createPiAiRefresh } from './src/pi-ai-refresh.js';
+import { ROUTE_ID } from './src/gateway-catalog.js';
 
 export const name = 'provider-quota';
 export const inject = ['llm', 'settings', 'credentials', 'connection', 'tools'];
@@ -76,7 +83,143 @@ export function apply(ctx, config = {}) {
   } : undefined);
   const launchEnvironment = nativeDeepSeekEndpointEnvironment(ctx.get('launchEnvironment'), () => process.env.DEEPSEEK_BASE_URL);
   const installation = resolveHostDshInstallation(ctx.get('profileContext'));
-  const catalogGrouping = loadModelCatalogGrouping(installation);
+  const catalogGroupingSnapshot = loadModelCatalogGrouping(installation);
+  const stockDirectoryEntry = async provider => {
+    const rows = (await ctx.llm.listConfigurableProviders()).filter(row => row?.provider === provider && row.settingsNs === 'llm-pi-ai');
+    return rows.length === 1 ? rows[0] : undefined;
+  };
+  const readStockRoute = async (provider, signal) => {
+    const route = await stockDirectoryEntry(provider);
+    const docs = (await ctx.settings.describe({ redactSecrets: true })).filter(row => row?.ns === 'llm-pi-ai');
+    signal.throwIfAborted();
+    const profile = docs[0]?.value?.providers?.[provider];
+    return docs.length === 1 && stockCatalogProfile(route, profile)
+      && (provider !== 'openai-codex' || profile?.apiKeyEnv === undefined);
+  };
+  const refreshPiAi = createPiAiRefresh({ ctx, installation });
+  const gatewayStorage = createGatewaySyncStorage(ctx);
+  const legacyGateway = validateGatewaySyncConfig(config.gatewaySync);
+  let gatewaySyncConfig = legacyGateway;
+  const gatewayStorageReady = entry && installation ? gatewayStorage.read().then(saved => {
+    if (saved) gatewaySyncConfig = validateGatewaySyncConfig({ ...saved, auto: legacyGateway.auto });
+  }) : Promise.resolve();
+  const gatewaySync = createGatewaySync({
+    settings: ctx.settings,
+    llm: ctx.llm,
+    injector: createCatalogInjector({ installation, route: ROUTE_ID }),
+    isStockRoute: async profile => resolveDshRuntimeVersion({ installation }) === '0.2.2-rc.5' && stockCatalogProfile(await stockDirectoryEntry(ROUTE_ID), profile),
+    refreshAdapter: refreshPiAi,
+    readConfig: () => gatewaySyncConfig,
+    saveConfig: async value => {
+      await gatewayStorageReady;
+      await gatewayStorage.write(value);
+      gatewaySyncConfig = value;
+    },
+  });
+  // Legacy profile metadata and plugin-owned cache are both read-only at boot.
+  const gatewayReady = gatewayStorageReady.then(() => gatewaySync.restore()).catch(() => undefined);
+  ctx.effect(() => {
+    return () => { gatewaySync.dispose(); void gatewayStorage.close(); };
+  });
+  // The bundled catalog-host snapshot only knows the shipped models; ids this plugin
+  // injected resolve too, so the route keeps its OpenCode grouping after a sync.
+  const upstreamCache = createUpstreamCatalogCache(ctx);
+  const upstreamCatalog = createUpstreamCatalog({ installation, cache: upstreamCache });
+  const catalogGrouping = (route, profile) => catalogGroupingSnapshot(route, profile,
+    route?.provider === ROUTE_ID ? gatewaySync.injectedIds() : upstreamCatalog.injectedIds(route?.provider));
+  const supplementCatalog = (provider, options) => upstreamCatalog.refresh(provider, options);
+  const catalogLifetime = new AbortController();
+  ctx.effect(() => {
+    const signal = catalogLifetime.signal;
+    // Restore only metadata for explicitly configured stock routes. Installation
+    // and startup do not fetch or change the user's model lists.
+    if (entry && installation) void (async () => {
+      const directory = await ctx.llm.listConfigurableProviders();
+      const docs = (await ctx.settings.describe({ redactSecrets: true })).filter(row => row?.ns === 'llm-pi-ai');
+      if (docs.length !== 1 || signal.aborted) return;
+      const reports = await Promise.all([gatewayReady, ...UPSTREAM_ROUTES.map(async provider => {
+        const rows = directory.filter(row => row?.settingsNs === 'llm-pi-ai' && row.provider === provider);
+        const profile = docs[0]?.value?.providers?.[provider];
+        if (rows.length !== 1 || !stockCatalogProfile(rows[0], profile)
+          || (provider === 'openai-codex' && profile?.apiKeyEnv !== undefined) || !Array.isArray(profile?.models) || !profile.models.length) return;
+        const ids = profile.models.map(model => model?.id).filter(id => typeof id === 'string');
+        if (ids.length) return upstreamCatalog.restoreCached(provider, { ids, signal });
+      })]);
+      if (!signal.aborted && reports.some(report => Array.isArray(report?.injected) ? report.injected.length > 0 : report?.injected > 0)) {
+        const refreshed = await refreshPiAi({ signal });
+        if (!refreshed.ok && !signal.aborted) ctx.logger?.warn?.(`provider-quota: native catalog not refreshed (${refreshed.reason})`);
+      }
+      if (legacyGateway.auto && !signal.aborted && await refreshPiAi.supported()) gatewaySync.startAuto();
+    })().catch(() => { /* Offline restoration is optional; stock settings remain in place. */ });
+    return () => { catalogLifetime.abort(); void upstreamCache.close(); };
+  });
+  let activeCatalogPrimes = 0;
+  // In rc.5 the streaming bridge attaches a body even to GET; the Fetch
+  // Request constructor rejects it before routing. The registry keys by path,
+  // so keep the credential-free bootstrap and the bounded action separate.
+  const catalogJson = (value, status = 200) => Response.json(value, {
+    status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
+  });
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: '/api/provider-quota-model-catalog', methods: ['GET'], requestBody: 'buffered',
+    async fetch(request) {
+      if (request.method !== 'GET') return catalogJson({ error: 'invalid-request' }, 405);
+      if (!sameOriginOAuthRequest(request)) return catalogJson({ error: 'forbidden' }, 403);
+      const params = new URL(request.url).searchParams;
+      const csrf = colors.browserRead().csrf;
+      if (params.size === 0) return catalogJson({ csrf });
+      const provider = params.get('provider');
+      if (params.size !== 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(provider ?? '')) return catalogJson({ error: 'invalid-request' }, 400);
+      try {
+        const signal = AbortSignal.any([request.signal, catalogLifetime.signal, AbortSignal.timeout(1500)]);
+        if (!await readStockRoute(provider, signal)) return catalogJson({ error: 'unsupported' }, 409);
+        const models = await readInstalledModelCatalog(ctx.llm, provider, signal);
+        if (!models.length) return catalogJson({ error: 'catalog-unavailable' }, 503);
+        return catalogJson({ csrf, retainModelIds: models.map(model => model.id) });
+      } catch { return catalogJson({ error: 'catalog-unavailable' }, 503); }
+    },
+  }));
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: '/api/provider-quota-model-catalog/action', methods: ['POST'], requestBody: 'streaming',
+    async fetch(request) {
+      const json = catalogJson;
+      if (request.method !== 'POST') return json({ error: 'invalid-request' }, 405);
+      if (!sameOriginOAuthRequest(request)) return json({ error: 'forbidden' }, 403);
+      if (!colors.csrfMatches(request.headers.get('X-Quota-Settings-CSRF')) || !/^application\/json(?:\s*;|$)/i.test(request.headers.get('Content-Type') ?? '')) return json({ error: 'forbidden' }, 403);
+      if (activeCatalogPrimes >= 4) return json({ error: 'busy' }, 429);
+      activeCatalogPrimes++;
+      try {
+        const signal = AbortSignal.any([request.signal, catalogLifetime.signal, AbortSignal.timeout(5000)]);
+        const { provider, modelIds, action, ...extra } = await readSettingsPayload(request, signal);
+        if (Object.keys(extra).length || (action !== undefined && (action !== 'verify' || provider !== ROUTE_ID))
+          || (provider !== ROUTE_ID && !UPSTREAM_ROUTES.includes(provider)) || !Array.isArray(modelIds)
+          || !modelIds.length || modelIds.length > 32 || modelIds.some(id => typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(id))) return json({ error: 'invalid-request' }, 400);
+        if (provider === ROUTE_ID) await gatewayReady;
+        if (!await readStockRoute(provider, signal)) return json({ error: 'unsupported' }, 409);
+        if (action === 'verify') {
+          // Check the actual native picker inventory, not the discovery list or
+          // the fact that the settings write succeeded.
+          await gatewaySync.reconcileSaved({ modelIds, signal });
+          signal.throwIfAborted();
+          if (!await readStockRoute(provider, signal)) return json({ error: 'unsupported' }, 409);
+          const advertised = new Set((await ctx.llm.listModels(provider)).map(model => model.id));
+          return json({ visibleModelIds: [...new Set(modelIds)].filter(id => advertised.has(id)) });
+        }
+        const initial = new Set((await readInstalledModelCatalog(ctx.llm, provider, signal)).map(model => model.id));
+        if (modelIds.some(id => !initial.has(id)) || (provider === ROUTE_ID && modelIds.some(id => gatewaySync.injectedIds().has(id) && !gatewaySyncConfig.catalog.some(model => model.id === id)))) {
+          if (provider === ROUTE_ID && !await refreshPiAi.supported()) return json({ error: 'unsupported' }, 409);
+          const result = provider === ROUTE_ID ? await gatewaySync.prime({ signal }) : await supplementCatalog(provider, { signal });
+          if (result.error || result.ok === false) return json({ error: 'catalog-unavailable' }, 503);
+        }
+        if (!await readStockRoute(provider, signal)) return json({ error: 'unsupported' }, 409);
+        const available = new Set((await readInstalledModelCatalog(ctx.llm, provider, signal)).map(model => model.id));
+        return json({ resolvedModelIds: [...new Set(modelIds)].filter(id => available.has(id)) });
+      } catch (cause) {
+        const invalid = cause?.code === 'invalid-request';
+        return json({ error: invalid ? 'invalid-request' : 'catalog-unavailable' }, invalid ? 400 : 503);
+      } finally { activeCatalogPrimes--; }
+    },
+  }));
   const manager = new QuotaManager({
     llm: ctx.llm, settings: ctx.settings, credentials: ctx.credentials, launchEnvironment,
     deepseekAccount: ctx.get('deepseekAccount'), agentDefaultModel: ctx.get('agentDefaultModel'),
@@ -132,7 +275,10 @@ export function apply(ctx, config = {}) {
         const signal = AbortSignal.any([request.signal, discoveryLifetime.signal, AbortSignal.timeout(15_000)]);
         signal.throwIfAborted();
         const raw = await readSettingsPayload(request, signal);
-        const work = runModelDiscovery({ llm: ctx.llm, settings: ctx.settings, credentials: ctx.credentials }, raw, { signal });
+        const work = runModelDiscovery({
+          llm: ctx.llm, settings: ctx.settings, credentials: ctx.credentials, supplementCatalog,
+          reconcileSavedGo: async options => { await gatewayReady; return gatewaySync.reconcileSaved(options); },
+        }, raw, { signal });
         // Bound service calls which don't expose cancellation; the same signal
         // fences subsequent credential lookups and fetches inside the operation.
         let stop;
@@ -148,6 +294,27 @@ export function apply(ctx, config = {}) {
         const error = ['invalid-request', 'unsupported', 'timeout', 'cancelled'].includes(cause?.code) ? cause.code : 'failed';
         return Response.json({ error }, { status: error === 'invalid-request' ? 400 : error === 'timeout' ? 504 : 503, headers });
       } finally { activeDiscoveries--; }
+    },
+  }));
+  ctx.effect(() => ctx.tools.register({
+    name: 'opencode_go_model_sync',
+    description: 'Keep the existing opencode-go route current with the OpenCode Go gateway: read sync status, or sync so models the bundled pi-ai catalog lacks become usable inside that same route. Sync edits only that route\'s model list; it never adds a route, never changes a protocol or endpoint, and never reads or sends a credential.',
+    deferLoading: true,
+    parameters: { type: 'object', properties: { action: { type: 'string', enum: ['read', 'sync'], description: 'Default read. Sync fetches the gateway model list and updates the opencode-go route.' } }, additionalProperties: false },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+    timeoutMs: 30_000,
+    isConcurrencySafe: args => args?.action !== 'sync',
+    async execute(args) {
+      try {
+        await gatewayReady;
+        if (args?.action !== 'sync') return gatewaySync.status();
+        if (!await refreshPiAi.supported()) return { error: 'unsupported' };
+        return await gatewaySync.sync();
+      }
+      catch (cause) {
+        const allowed = ['busy', 'unavailable', 'directory-unavailable', 'directory-too-large', 'invalid-directory', 'namespace-unavailable', 'rejected', 'config-unavailable'];
+        return { error: allowed.includes(cause?.code) ? cause.code : 'unavailable', ...(cause?.code === 'rejected' && typeof cause.detail === 'string' && cause.detail ? { detail: cause.detail } : {}) };
+      }
     },
   }));
   const companyRules = new CompanyRulesManager({ cache: createCompanyRulesCache(ctx) });

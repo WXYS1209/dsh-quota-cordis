@@ -18,13 +18,14 @@ const contracts = new Map([
   ['deepseek', ['https://api.deepseek.com', 'openai-completions', 'DEEPSEEK_API_KEY']],
 ]);
 const reasonCodes = new Set(['unsupported', 'unsafe-endpoint', 'failed', 'network', 'platform-error', 'timeout', 'authentication', 'missing-credential']);
+const supplementalRoutes = new Set(['openai-codex', 'zai-coding-cn', 'openai']);
 const fault = code => Object.assign(new Error(code), { code });
 const check = signal => { if (signal?.aborted) throw fault('cancelled'); };
 const profileAt = (root, path) => path.reduce((node, key) => own(node, key) ? node[key] : undefined, root);
 const clean = base => typeof base === 'string' ? base.replace(/\/+$/, '') : undefined;
 
-async function boundedCatalog(read, parent) {
-  const budget = AbortSignal.timeout(750);
+async function boundedCatalog(read, parent, ms = 750) {
+  const budget = AbortSignal.timeout(ms);
   const signal = parent ? AbortSignal.any([parent, budget]) : budget;
   check(signal);
   let stop;
@@ -95,7 +96,25 @@ function candidates(value) {
   return [...models.values()];
 }
 
-export async function runModelDiscovery(services, draft, { signal, live = discoverPlatformModels } = {}) {
+// Supplemental catalogs describe stock routes only, never a proxy, explicit
+// protocol override, or a browser draft pointing to a different destination.
+export const stockCatalogProfile = (entry, profile, draft) => entry?.declared === false
+  && entry.settingsNs === NS && entry.settingsPath?.length === 2
+  && entry.settingsPath[0] === 'providers' && entry.settingsPath[1] === entry.provider
+  && (entry.baseURLEnv === undefined || (Array.isArray(entry.baseURLEnv) && entry.baseURLEnv.length === 0))
+  && profile?.api === undefined && profile?.baseURL === undefined
+  && (profile?.headers === undefined || (profile.headers && typeof profile.headers === 'object' && !Object.keys(profile.headers).length))
+  && !draft?.endpointChanged && draft?.api === undefined
+  && (draft?.baseURL === undefined || draft.baseURL === entry.defaultBaseURL);
+
+// The DSH adapter's provider-only discovery branch reads the installed catalog
+// without using an endpoint, draft credentials, or the effective shortlist.
+export function readInstalledModelCatalog(llm, provider, signal) {
+  if (typeof llm?.discoverModels !== 'function' || typeof provider !== 'string' || !identifier.test(provider)) throw fault('unsupported');
+  return boundedCatalog(async catalogSignal => candidates(await llm.discoverModels(NS, { provider }, catalogSignal)), signal);
+}
+
+export async function runModelDiscovery(services, draft, { signal, live = discoverPlatformModels, supplementBudgetMs = 3200 } = {}) {
   validate(draft);
   check(signal);
   const { llm, settings, credentials } = services;
@@ -117,8 +136,29 @@ export async function runModelDiscovery(services, draft, { signal, live = discov
   // neither baseURL nor key, so it cannot retry the failed listing request.
   const standardPath = entry?.settingsPath?.length === 2 && entry.settingsPath[0] === 'providers' && entry.settingsPath[1] === draft.provider;
   const bundled = draft.settingsNs === NS && standardPath && entry.declared === false;
-  const fallback = () => boundedCatalog(async catalogSignal => candidates(await llm.discoverModels(draft.settingsNs, { provider: draft.provider }, catalogSignal)), signal);
+  const fallback = () => readInstalledModelCatalog(llm, draft.provider, signal);
+  const stock = stockCatalogProfile(entry, profile, draft);
+  if (stock && draft.provider === 'opencode-go' && Array.isArray(profile?.models) && profile.models.length
+    && typeof services.reconcileSavedGo === 'function') {
+    // Reopening the existing Fetch dialog can repair already-saved models
+    // without re-adding them. Recovery is optional; never hide discovery.
+    try { await boundedCatalog(child => services.reconcileSavedGo({ signal: child }), signal, 2200); }
+    catch { check(signal); }
+  }
+  const retain = native => stock && !(Array.isArray(profile?.models) && profile.models.length) && native?.length
+    ? { retainModelIds: native.map(model => model.id) } : {};
   const contract = bundled ? contracts.get(draft.provider) : undefined;
+  const supplement = async () => {
+    if (!supplementalRoutes.has(draft.provider) || !stock || typeof services.supplementCatalog !== 'function') return {};
+    // Do not send draft credentials or endpoint overrides to the public source.
+    if (draft.provider === 'openai-codex' && (draft.apiKey !== undefined || profile?.apiKeyEnv !== undefined)) return {};
+    try {
+      const result = await boundedCatalog(child => services.supplementCatalog(draft.provider, { signal: child }), signal, supplementBudgetMs);
+      check(signal);
+      if (result?.ok) return { models: candidates(result.entries) };
+      return { unavailable: result?.reason !== 'unsupported-route' };
+    } catch { check(signal); return { unavailable: true }; }
+  };
   let reason;
   try {
     if (draft.settingsNs !== NS || (entry && !standardPath)) throw fault('unsupported');
@@ -157,21 +197,30 @@ export async function runModelDiscovery(services, draft, { signal, live = discov
     // the process proxy. Only an exact, locally shipped contract may use it.
     let models = candidates(await live({ baseURL, api }, { apiKey, signal, useHostProxy: platformDefault }));
     check(signal);
+    let native;
     if (models.length && bundled && platformDefault && sameRoute) {
-      try { models = present(models, await fallback()); } catch { /* Optional metadata cannot replace the live result. */ }
+      try { native = await fallback(); models = present(models, native); } catch { /* Optional metadata cannot replace the live result. */ }
       check(signal);
     }
-    return { source: 'live', scope: apiKey ? 'credential' : 'public', models };
+    return { source: 'live', scope: apiKey ? 'credential' : 'public', models, ...retain(native) };
   } catch (error) {
     check(signal);
     reason = reasonCodes.has(error?.code) ? error.code : 'failed';
   }
-  if (bundled && typeof llm.discoverModels === 'function') {
-    try {
-      const models = await fallback();
-      check(signal);
-      return { source: 'dsh-catalog', reason, models };
-    } catch { check(signal); }
+  if (bundled) {
+    let native;
+    if (typeof llm.discoverModels === 'function') {
+      try { native = await fallback(); } catch { check(signal); }
+    }
+    const { models: extra, unavailable } = await supplement();
+    check(signal);
+    if (extra?.length) {
+      const supplementIds = new Set(extra.map(model => model.id));
+      // If the current Host already lists injected models, use the verified
+      // catalog projection for those IDs without displaying them twice.
+      return { source: 'supplemental-catalog', reason, models: [...(native ?? []).filter(model => !supplementIds.has(model.id)), ...extra], ...retain(native) };
+    }
+    if (native) return { source: 'dsh-catalog', reason: unavailable ? 'supplement-unavailable' : reason, models: native, ...retain(native) };
   }
   return { error: reason };
 }

@@ -2,6 +2,14 @@
 
 All notable changes are documented here. Release dates from 0.7.3 use Asia/Shanghai (UTC+08:00); earlier entries retain their recorded UTC dates.
 
+## 0.8.0 — 2026-12-04
+
+- Supplement the existing Codex, Z.AI Coding CN and OpenAI model lists with compatible entries from the public pi-ai catalog when live discovery is unavailable. Use the existing model picker and save action; no routes, credential settings or protocol overrides are added. Successful live lists, including empty lists, remain authoritative.
+- Add **OpenCode Go model sync** for the existing stock `opencode-go` route. Persist compatible metadata before editing a model shortlist; verify exact IDs without resolving credentials, and roll back only unchanged sync-owned edits on a definite model miss. Skip repointed routes and keep default lists implicit. On the verified Desktop runtime, restore cached entries offline and refresh only the native pi-ai adapter when needed.
+- Preserve the installed model list when first adding explicit selections to a stock route. Refuse to replace an unknown baseline or overwrite model overrides. Keep known-model saves local, prepare only missing IDs, and retry an exact catalog refusal at most once.
+- Verify newly saved stock OpenCode Go models against the native conversation catalog. Recover already-saved supplemental models whose native adapter snapshot is stale without rewriting their shortlist. Use DSH-valid storage unit names so the installed JSON backend can persist and reopen catalog metadata, and retry a Go cache open that failed before storage activation.
+- Keep built-in discovery available when the optional supplement times out. Fix the Desktop bridge's credential-free catalog bootstrap by separating the buffered read from streaming actions. Keep the verified stock OpenCode Go route grouped during a missing-model diagnostic without treating that hint as a usable endpoint. Show actionable save failures beside the footer without displaying raw Host errors.
+
 ## 0.7.5 — 2026-11-20
 
 - Rename the plugin to **DSH Quota+**; the descriptor now lives in the plugin description, page subtitle and README rather than the title. Rework that description to foreground the quota/usage dashboard, multi-provider model management, and the enhancements on top of DSH’s official model settings (authorization, model selection, reasoning effort). Unify the terminology on 模型提供商 / 提供商 (model provider / provider) across the UI, README, security notes and provider-rule documentation.

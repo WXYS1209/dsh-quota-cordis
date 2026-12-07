@@ -35,7 +35,7 @@ test('live candidates win, DSH only enriches exact matches on the default route'
     assert.equal(apiKey, 'synthetic');
     return [{ id: 'new', name: 'Platform name' }, { id: 'newer', debug: 'never exposed' }];
   } });
-  assert.deepEqual(result, { source: 'live', scope: 'credential', models: [{ id: 'new', name: 'Platform name', contextWindow: 1000 }, { id: 'newer' }] });
+  assert.deepEqual(result, { source: 'live', scope: 'credential', models: [{ id: 'new', name: 'Platform name', contextWindow: 1000 }, { id: 'newer' }], retainModelIds: ['new', 'old'] });
   assert.deepEqual(calls.at(-1), ['dsh', 'llm-pi-ai', { provider: 'openai' }]);
 });
 
@@ -47,6 +47,22 @@ test('empty live list is not a failure, Go uses its own public endpoint', async 
     return [];
   } }), { source: 'live', scope: 'public', models: [] });
   assert.equal(calls.some(([type]) => type === 'dsh'), false);
+});
+
+test('Go falls back to the installed catalog when its gateway is offline', async () => {
+  const { calls, services, draft } = fixture('opencode-go');
+  // On the shipped directory this provider is bundled even with no configured
+  // profile, and can have no display default URL because models mix protocols.
+  const result = await runModelDiscovery(services, draft, { live: async (target, options) => {
+    assert.deepEqual(target, { baseURL: 'https://opencode.ai/inference/go/v1', api: 'openai-completions' });
+    assert.equal(options.apiKey, undefined);
+    throw Object.assign(new Error('private upstream network error'), { code: 'network' });
+  } });
+  assert.deepEqual(result, {
+    source: 'dsh-catalog', reason: 'network',
+    models: [{ id: 'new', contextWindow: 1000 }, { id: 'old' }], retainModelIds: ['new', 'old'],
+  });
+  assert.deepEqual(calls.filter(([kind]) => kind === 'dsh'), [['dsh', 'llm-pi-ai', { provider: 'opencode-go' }]]);
 });
 
 test('failed live request falls back with sanitized reason, no address or key replay', async () => {
@@ -65,6 +81,60 @@ test('OAuth-only built-in uses official fallback without touching credentials or
   const result = await runModelDiscovery(services, draft, { live: async () => assert.fail('no network') });
   assert.equal(result.reason, 'unsupported');
   assert.deepEqual(calls, [['dsh', 'llm-pi-ai', { provider: 'openai-codex' }]]);
+});
+
+test('stock Codex and Z.AI Coding discover missing models from their own supplemental catalog', async () => {
+  for (const [provider, baseURL, id] of [
+    ['openai-codex', 'https://chatgpt.com/backend-api', 'gpt-6.2-sol'],
+    ['zai-coding-cn', 'https://open.bigmodel.cn/api/coding/paas/v4', 'glm-5.4'],
+  ]) {
+    const { calls, services, draft } = fixture(provider, { oauth: provider === 'openai-codex' });
+    const list = services.llm.listConfigurableProviders;
+    services.llm.listConfigurableProviders = () => list().map(row => ({ ...row, defaultBaseURL: baseURL }));
+    services.supplementCatalog = async route => {
+      assert.equal(route, provider);
+      return { ok: true, entries: [{ id, name: id, input: ['text', 'image'], baseUrl: baseURL }, { id: 'new', contextWindow: 1000 }] };
+    };
+    const result = await runModelDiscovery(services, { ...draft, baseURL }, { live: async () => assert.fail('no service endpoint probe') });
+    assert.equal(result.source, 'supplemental-catalog');
+    assert.deepEqual(result.models, [{ id: 'old' }, { id, name: id, inputModalities: ['text', 'image'] }, { id: 'new', contextWindow: 1000 }]);
+    assert.deepEqual(calls, [['dsh', 'llm-pi-ai', { provider }]], 'does not use saved subscription credentials');
+  }
+});
+
+test('a failed supplemental fetch reports the fallback without exposing an upstream error', async () => {
+  const { services, draft } = fixture('openai-codex', { oauth: true });
+  services.supplementCatalog = async () => { throw new Error('private upstream payload'); };
+  assert.deepEqual(await runModelDiscovery(services, draft), {
+    source: 'dsh-catalog', reason: 'supplement-unavailable', models: [{ id: 'new', contextWindow: 1000 }, { id: 'old' }], retainModelIds: ['new', 'old'],
+  });
+});
+
+test('a slow optional supplement cannot consume the native catalog response', async () => {
+  const { services, draft } = fixture('openai-codex', { oauth: true });
+  let child;
+  services.supplementCatalog = (_, { signal }) => { child = signal; return new Promise(() => {}); };
+  const keepAlive = setTimeout(() => {}, 500);
+  try {
+    const result = await runModelDiscovery(services, draft, { signal: AbortSignal.timeout(400), supplementBudgetMs: 10 });
+    assert.equal(result.source, 'dsh-catalog');
+    assert.equal(result.reason, 'supplement-unavailable');
+    assert.deepEqual(result.retainModelIds, ['new', 'old']);
+    assert.equal(child.aborted, true);
+  } finally { clearTimeout(keepAlive); }
+});
+
+test('cannot supplement a remapped route or override a successful empty live list', async () => {
+  for (const profile of [{ api: 'openai-responses' }, { baseURL: 'https://example.org' }, { apiKeyEnv: 'OVERRIDE_KEY' }]) {
+    const { services, draft } = fixture('openai-codex', { oauth: true, profile });
+    services.supplementCatalog = () => assert.fail('remapped routes must not get supplemental metadata');
+    assert.equal((await runModelDiscovery(services, draft)).source, 'dsh-catalog');
+  }
+  const { services, draft } = fixture('openai');
+  let fetched = false;
+  services.supplementCatalog = () => { fetched = true; return { ok: true, entries: [{ id: 'extra' }] }; };
+  assert.deepEqual(await runModelDiscovery(services, { ...draft, apiKey: 'synthetic' }, { live: async () => [] }), { source: 'live', scope: 'credential', models: [] });
+  assert.equal(fetched, false);
 });
 
 test('explicit temporary key works for a new unlisted compatible route without credential lookup', async () => {
@@ -116,16 +186,28 @@ test('HTTP route enforces Host origin and settings CSRF before accessing credent
   const { calls, services } = fixture('openai-codex', { oauth: true });
   const routes = new Map();
   const ctx = {
-    ...services, get() {}, provide() {}, effect(setup) { setup(); },
+    ...services,
+    // The HTTP admission test must not load the user's Desktop catalog or use the network.
+    get(key) { return key === 'profileContext' ? { installAnchor: '/synthetic/dsh-install/package.json' } : undefined; },
+    provide() {}, effect(setup) { setup(); },
     connection: { fetch: { register(options) { routes.set(options.path, options); } } },
     tools: { register() {} },
   };
   apply(ctx);
-  const settings = await routes.get('/api/provider-quota-settings').fetch(new Request('http://dsh.internal/api/provider-quota-settings'));
-  const { csrf } = await settings.json();
-  assert.equal(typeof csrf, 'string');
-  calls.length = 0;
+  const catalog = routes.get('/api/provider-quota-model-catalog');
+  assert.deepEqual(catalog.methods, ['GET']);
+  assert.equal(catalog.requestBody, 'buffered');
+  const bootstrap = await catalog.fetch(new Request('http://dsh.internal/api/provider-quota-model-catalog', {
+    headers: { Host: 'localhost:3080', 'Sec-Fetch-Site': 'same-origin' },
+  }));
+  assert.equal(bootstrap.status, 200);
+  assert.equal(bootstrap.headers.get('Cache-Control'), 'no-store');
+  const { csrf, ...catalogRest } = await bootstrap.json();
+  assert.match(csrf, /^[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual(catalogRest, {});
+  assert.deepEqual(calls, []);
   const route = routes.get('/api/provider-quota-model-discovery');
+  assert.deepEqual(route.methods, ['POST']);
   assert.equal(route.requestBody, 'streaming');
   const post = (origin, token) => route.fetch(new Request('http://dsh.internal/api/provider-quota-model-discovery', {
     method: 'POST', headers: { Host: 'localhost:3080', Origin: origin, 'Content-Type': 'application/json', 'X-Quota-Settings-CSRF': token },

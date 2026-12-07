@@ -9,11 +9,11 @@ const { selectVisibleProviderCandidates, dedupeDiscoveredModels } = vm.runInNewC
 const editor = source.split('function ProviderManagerEditor({ manager, target, mode, onBack, onSaved })')[1].split('function ProviderSettings')[0];
 const help = source.split('function ProviderKeyHelp(')[1].split('function ProviderDiscoveryDialog(')[0];
 const dialog = source.split('function ProviderDiscoveryDialog(')[1].split('function ProviderModelIcon(')[0];
-const discoverBody = editor.split('async function discover()')[1].split('function appendSelectedCandidates()')[0];
+const discoverBody = editor.split('async function discover()')[1].split('async function appendSelectedCandidates()')[0];
 const closeBody = editor.split('function closeDiscovery()')[1].split('React.useEffect')[0];
 // Run actual async action functions with injected callbacks, not React hooks or a DOM simulation.
 const actions = vm.runInNewContext(`env => {
-  const { namespace, namespaceId, discoveryBusy, profileDisabled, isNewCustom, isCustomRoute, routeId, urlText, endpointChanged, protocol, keyDraft, manager, discoveryController,
+  const { namespace, namespaceId, discoveryBusy, profileDisabled, isNewCustom, isCustomRoute, routeId, urlText, endpointChanged, protocol, keyDraft, manager, discoveryController, stockCatalog, retentionController, setRetainedModelIds, setRetentionBusy, setRetentionError,
     setDiscoveryOpen, setDiscoveryBusy, setDiscoveryCompleted, setDiscoveryError, setCandidateQuery, setCandidates, setSelectedCandidates } = env;
   function closeDiscovery() ${closeBody}
   async function discover() ${discoverBody}
@@ -23,8 +23,8 @@ const normalize = value => JSON.parse(JSON.stringify(value));
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 function fixture(discoverModels, overrides = {}) {
   const events = [];
-  const env = { namespace: {}, namespaceId: 'test', discoveryBusy: false, profileDisabled: false, isNewCustom: false, isCustomRoute: false, routeId: 'test-provider', urlText: 'https://models.example.test/v1', protocol: 'openai-completions', keyDraft: '', manager: { discoverModels }, discoveryController: { current: null }, ...overrides };
-  for (const name of ['setDiscoveryOpen', 'setDiscoveryBusy', 'setDiscoveryCompleted', 'setDiscoveryError', 'setCandidateQuery', 'setCandidates', 'setSelectedCandidates']) env[name] = value => { events.push([name, value]); };
+  const env = { namespace: {}, namespaceId: 'test', discoveryBusy: false, profileDisabled: false, isNewCustom: false, isCustomRoute: false, routeId: 'test-provider', urlText: 'https://models.example.test/v1', protocol: 'openai-completions', keyDraft: '', manager: { discoverModels }, discoveryController: { current: null }, retentionController: { current: null }, stockCatalog: true, ...overrides };
+  for (const name of ['setDiscoveryOpen', 'setDiscoveryBusy', 'setDiscoveryCompleted', 'setDiscoveryError', 'setCandidateQuery', 'setCandidates', 'setSelectedCandidates', 'setRetainedModelIds', 'setRetentionBusy', 'setRetentionError']) env[name] = value => { events.push([name, value]); };
   return { env, events, ...actions(env) };
 }
 
@@ -149,14 +149,14 @@ test('discovery results exist only in the modal and confirmation remains additiv
   assert.equal(editor.includes("candidates.length ? h('div', { className: 'pq-manager-discovery'"), false);
   assert.ok(editor.includes('discoveryOpen ? h(ProviderDiscoveryDialog,'));
   assert.ok(editor.includes('onDismiss: closeDiscovery'));
-  assert.ok(editor.includes('if (profileDisabled || discoveryBusy || !discoveryOpen) return'));
+  assert.ok(editor.includes('if (profileDisabled || hasModelOverrides || discoveryBusy || retentionBusy || !discoveryOpen) return'));
   assert.ok(editor.includes('candidates.filter(model => selectedCandidates.has(model.id) && !currentIds.has(model.id))'));
   assert.ok(editor.includes('checked: alreadyAdded || selectedCandidates.has(model.id)'));
   assert.ok(editor.includes('disabled: alreadyAdded || profileDisabled || discoveryBusy'));
   assert.ok(editor.includes('selectVisibleProviderCandidates(current, visibleCandidates.map'));
   assert.ok(editor.includes('if (discoveryOpen) closeDiscovery();'));
   assert.ok(closeBody.includes('discoveryController.current?.abort()'));
-  const append = editor.split('function appendSelectedCandidates()')[1].split('function addFieldOperation')[0];
+  const append = editor.split('async function appendSelectedCandidates()')[1].split('function addFieldOperation')[0];
   assert.equal(/manager\.(?:writeSettings|storeCredential)/.test(append), false);
   assert.ok(append.includes('setDiscoveryOpen(false)'));
 });

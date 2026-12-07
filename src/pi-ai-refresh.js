@@ -1,0 +1,107 @@
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { resolveDshRuntimeVersion } from './version.js';
+
+const NATIVE_ID = 'llm-pi-ai';
+const NATIVE_PACKAGE = '@deepseek-ai/dsh-llm-pi-ai';
+const DSH_VERSION = '0.2.2-rc.5';
+const CORDIS = '@deepseek-ai/cordis';
+// Cordis 4.1.0 FiberState is a const enum (not an ESM export).
+const LOADING = 1;
+const ACTIVE = 2;
+const failure = reason => ({ ok: false, reason });
+
+async function loadNativeAdapter(installation) {
+  if (resolveDshRuntimeVersion({ installation }) !== DSH_VERSION) return undefined;
+  const requireFromDsh = createRequire(join(installation, 'package.json'));
+  const matches = (name, version) => {
+    const manifest = JSON.parse(readFileSync(requireFromDsh.resolve(`${name}/package.json`), 'utf8'));
+    return manifest.name === name && manifest.version === version;
+  };
+  if (!matches(NATIVE_PACKAGE, DSH_VERSION) || !matches('@deepseek-ai/dsh-config-editor', DSH_VERSION) ||
+      !matches(CORDIS, '4.1.0') || !matches('@deepseek-ai/cordis-plugin-loader', '1.1.0')) return undefined;
+  return import(pathToFileURL(requireFromDsh.resolve(NATIVE_PACKAGE)).href);
+}
+
+// The native adapter caches resolved profiles by the providers snapshot's
+// identity. Entry.refresh() skips running fibers, and the Loader deliberately
+// skips equivalent Volatile values. Cordis's public Fiber.restart() re-runs
+// only the owning plugin with its retained config, without a config commit.
+// It briefly unpublishes that adapter's own registrations: batch cold restores
+// and do not invoke this for no-op catalog loads or ordinary native config saves.
+export function createPiAiRefresh({ ctx, installation, loadAdapter = loadNativeAdapter } = {}) {
+  let loadedAdapter;
+  let pending = Promise.resolve();
+  const installed = () => (loadedAdapter ??= Promise.resolve().then(() => loadAdapter(installation)).catch(() => undefined));
+  const target = native => {
+    if (native?.name !== NATIVE_ID || typeof native.apply !== 'function') return failure('unsupported-runtime');
+    const editor = ctx?.get?.('configEditor');
+    if (typeof editor?.entries !== 'function') return failure('native-pi-ai-unavailable');
+    // Do not guess from a display name or match a third-party adapter.
+    // A second Entry with the same package/id/namespace makes the target
+    // ambiguous even when only one row looks stock.
+    const matches = editor.entries().filter(entry => entry?.options?.id === NATIVE_ID ||
+      entry?.options?.name === NATIVE_PACKAGE || entry?.moduleNamespace === native);
+    if (matches.length > 1) return failure('native-pi-ai-ambiguous');
+    const [entry] = matches;
+    if (entry?.options?.id !== NATIVE_ID || entry.options.name !== NATIVE_PACKAGE ||
+        entry.options.group || entry.moduleNamespace !== native) return failure('native-pi-ai-unavailable');
+    // The Loader exposes a thenable wrapper; use the canonical fiber.
+    const fiber = entry.fiber?.ctx?.fiber;
+    if (fiber?.entry !== entry || fiber.runtime?.callback !== native.apply ||
+        !Number.isSafeInteger(fiber.uid) || fiber.uid <= 0 || typeof fiber.restart !== 'function') {
+      return failure('native-pi-ai-inactive');
+    }
+    return { ok: true, entry, fiber };
+  };
+
+  const refresh = ({ signal } = {}) => {
+    const operation = pending.then(async () => {
+      if (signal?.aborted) return failure('aborted');
+      const native = await installed();
+      if (signal?.aborted) return failure('aborted');
+      if (!native) return failure('unsupported-runtime');
+      const restart = async () => {
+        if (signal?.aborted) return failure('aborted');
+        const selected = target(native);
+        if (!selected.ok) return selected;
+        const { entry, fiber } = selected;
+        const stillActive = () => {
+          const current = target(native);
+          return current.ok && current.entry === entry && current.fiber === fiber && fiber.state === ACTIVE;
+        };
+        if (fiber.state === LOADING && typeof fiber.await === 'function') await fiber.await();
+        if (signal?.aborted) return failure('aborted');
+        if (!stillActive()) return failure('native-pi-ai-inactive');
+        await fiber.restart();
+        return stillActive() ? { ok: true } : failure('native-pi-ai-refresh-failed');
+      };
+
+      try {
+        const hmr = ctx?.get?.('hmr');
+        // The Config editor uses the same queue, so resolution and restart do
+        // not overlap profile reconciliation when a Host provides HMR.
+        if (hmr !== undefined && typeof hmr?.runExclusive !== 'function') return failure('native-pi-ai-unavailable');
+        return await (hmr === undefined ? restart() : hmr.runExclusive(restart));
+      } catch {
+        // Do not marshal errors from config/startup hooks: they can mention
+        // configuration details. Expose only a stable, credential-free code.
+        return failure('native-pi-ai-refresh-failed');
+      }
+    });
+    pending = operation;
+    return operation;
+  };
+  // A preflight before injecting catalog data; the operation checks again in
+  // the HMR queue in case the target changed between preflight and injection.
+  refresh.supported = async () => {
+    try {
+      const selected = target(await installed());
+      const hmr = ctx?.get?.('hmr');
+      return selected.ok && selected.fiber.state === ACTIVE && (hmr === undefined || typeof hmr?.runExclusive === 'function');
+    } catch { return false; }
+  };
+  return refresh;
+}
