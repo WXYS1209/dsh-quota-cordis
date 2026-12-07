@@ -6,14 +6,15 @@ import vm from 'node:vm';
 const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
 const pure = source.split('// BEGIN PURE LAYOUT')[1]?.split('// END PURE LAYOUT')[0];
 const { providerEditorCompany, providerRetryPolicyBranches, providerRetryPolicyOperations, providerCredentialPlaceholder, isBundledProviderCatalog,
-  isStockProviderCatalog, hasProviderModelOverrides, inheritedProviderModelSources, addedProviderModelIds, providerSettingsRefusal, writeProviderWithCatalog } = vm.runInNewContext(`${pure}\n({providerEditorCompany,providerRetryPolicyBranches,providerRetryPolicyOperations,providerCredentialPlaceholder,isBundledProviderCatalog,isStockProviderCatalog,hasProviderModelOverrides,inheritedProviderModelSources,addedProviderModelIds,providerSettingsRefusal,writeProviderWithCatalog})`, { URL });
+  isStockProviderCatalog, hasProviderModelOverrides, inheritedProviderModelSources, addedProviderModelIds, providerSettingsRefusal, writeProviderWithCatalog,
+  providerModelDraftRow, providerReasoningOverrideOperations } = vm.runInNewContext(`${pure}\n({providerEditorCompany,providerRetryPolicyBranches,providerRetryPolicyOperations,providerCredentialPlaceholder,isBundledProviderCatalog,isStockProviderCatalog,hasProviderModelOverrides,inheritedProviderModelSources,addedProviderModelIds,providerSettingsRefusal,writeProviderWithCatalog,providerModelDraftRow,providerReasoningOverrideOperations})`, { URL });
 const normal = { dict: { mode: { value: 'normal' }, maxRetries: {}, retryableCodes: {}, backoff: {} } };
 const always = { dict: { mode: { value: 'always' }, backoff: {} } };
 const retryNode = { list: [normal, always] };
 const path = Object.freeze(['providers', 'example', 'retryPolicy']);
 const normalize = value => JSON.parse(JSON.stringify(value));
-const manager = source.split('function ProviderManager({ manager })')[1].split('function ProviderModelIcon')[0];
-const editor = source.split('function ProviderManagerEditor({ manager, target, mode, onBack, onSaved })')[1].split('function ProviderSettings')[0];
+const manager = source.split('function ProviderManager(')[1].split('function ProviderKeyHelp(')[0];
+const editor = source.split('function ProviderManagerEditor(')[1].split('function ProviderSettings(')[0];
 
 // Pure state/schema tests and source invariants only: not a React/DOM or visual-page simulation.
 test('inline editor pins its original company through regrouping, route removal and conflict refreshes', () => {
@@ -39,11 +40,11 @@ test('editing opens within the same provider article, without returning a replac
   assert.ok(manager.includes("className: 'pq-manager-card pq-manager-provider-entry'"));
   assert.ok(manager.includes("h('div', { id: editorId, hidden: !isEditing }, isEditing ? renderEditor() : null)"));
   assert.ok(manager.includes("'aria-expanded': isEditing, 'aria-controls': editorId"));
-  assert.ok(manager.includes('disabled: !state.writable || Boolean(target) || Boolean(removingId)'));
+  assert.match(manager, /disabled: !state\.writable \|\| isEditing \|\| Boolean\(removingId\)/);
   assert.ok(manager.includes("target && formMode === 'custom' ? h('article'"));
   assert.ok(editor.includes('pq-manager-inline-editor'));
   assert.equal(editor.includes("t('providerManagerEditorBack')"), false);
-  assert.ok(editor.includes("disabled: busy, onClick: onBack"));
+  assert.match(editor, /disabled: busy,[^\n]*onBack\(\)[^\n]*t\('providerManagerCancel'\)/);
 });
 
 test('address, retry selector and model catalog live inside one custom-settings fold above the footer', () => {
@@ -139,6 +140,76 @@ test('ordering is UID-based and keyboard-accessible, and filtering cannot silent
 const stockEntry = Object.freeze({ provider: 'openai', settingsNs: 'llm-pi-ai', declared: false });
 const stockPath = ['providers', 'openai'];
 const stockModelsPath = [...stockPath, 'models'];
+const modelOverridePath = id => [...stockPath, 'modelOverrides', id];
+const reasoningPath = id => [...modelOverridePath(id), 'reasoningEfforts'];
+function reasoningEdit(id, reasoningMode, reasoningEntries = {}) {
+  return Object.freeze({ ...providerModelDraftRow({ id }, `draft-${id}`), reasoningMode,
+    reasoningEntries: Object.freeze(reasoningEntries), reasoningTouched: true });
+}
+
+test('changing stock reasoning sets only the exact model leaf, never the model list or override dictionary', () => {
+  const id = 'vendor/model.v1';
+  const saved = Object.freeze({ [id]: Object.freeze({ contextWindow: 40000 }), other: Object.freeze({ reasoningEfforts: false }) });
+  const inherited = Object.freeze({ defaultModel: Object.freeze({ reasoningEfforts: Object.freeze({ high: 'base' }) }) });
+  const rows = Object.freeze([reasoningEdit(id, 'custom', { off: null, high: '  provider-high  ' }),
+    providerModelDraftRow({ id: 'other', reasoningEfforts: false }, 'other')]);
+  const effective = Object.freeze({ ...inherited, ...saved });
+  const before = JSON.stringify([rows, saved, inherited, effective]);
+  assert.deepEqual(normalize(providerReasoningOverrideOperations(stockPath, rows, saved, inherited, effective)), [
+    { op: 'set', path: reasoningPath(id), value: { off: null, high: 'provider-high' } },
+  ]);
+  const alreadyEffective = { ...effective, [id]: { ...saved[id], reasoningEfforts: { high: 'provider-high', off: null } } };
+  assert.deepEqual(normalize(providerReasoningOverrideOperations(stockPath, rows, saved, inherited, alreadyEffective)), []);
+  assert.equal(JSON.stringify([rows, saved, inherited, effective]), before);
+});
+
+test('inheriting stock reasoning unsets only the user-owned leaf if that model has other overrides', () => {
+  const id = 'vendor/model.v1';
+  const saved = Object.freeze({
+    [id]: Object.freeze({ reasoningEfforts: false, compat: Object.freeze({ supportsStore: false }), contextWindow: 40000 }),
+    sibling: Object.freeze({ reasoningEfforts: Object.freeze({ low: 'kept' }), maxTokens: 1200 }),
+  });
+  const inherited = Object.freeze({ [id]: Object.freeze({ reasoningEfforts: Object.freeze({ high: 'base-wire' }) }) });
+  const rows = Object.freeze([reasoningEdit(id, 'inherit'), providerModelDraftRow({ id: 'sibling' }, 'sibling')]);
+  const before = JSON.stringify([rows, saved, inherited]);
+  assert.deepEqual(normalize(providerReasoningOverrideOperations(stockPath, rows, saved, inherited, saved)), [
+    { op: 'unset', path: reasoningPath(id) },
+  ]);
+  assert.equal(JSON.stringify([rows, saved, inherited]), before);
+});
+
+test('inheriting a reasoning-only entry restores the inherited entry without overwriting siblings or copying defaults', () => {
+  const user = { modified: { reasoningEfforts: false }, sibling: { name: 'Kept' } };
+  const inherited = { modified: { reasoningEfforts: { high: 'base' }, contextWindow: 8192 }, inheritedOnly: { reasoningEfforts: { low: 'base' } } };
+  const effective = { ...inherited, ...user, modified: { ...inherited.modified, ...user.modified } };
+  const rows = [reasoningEdit('modified', 'inherit'), reasoningEdit('inheritedOnly', 'inherit'), reasoningEdit('sibling', 'inherit')];
+  // DSH Settings restores the lower layer at the exact unset path; leave unrelated entries alone.
+  const expected = [{ op: 'unset', path: modelOverridePath('modified') }];
+  assert.deepEqual(normalize(providerReasoningOverrideOperations(stockPath, rows, user, inherited, effective)), expected);
+  assert.deepEqual(normalize(providerReasoningOverrideOperations(stockPath, rows, user, undefined, user)), expected);
+  assert.deepEqual(normalize(providerReasoningOverrideOperations(stockPath, rows, undefined, inherited, inherited)), []);
+});
+
+test('a restored inherited value copied into the profile by Settings is not an override to reset again', () => {
+  const inherited = { stock: { reasoningEfforts: { off: null, high: 'base' } } };
+  const effective = { stock: { name: 'User name', reasoningEfforts: { high: 'base', off: null } } };
+  assert.deepEqual(normalize(providerReasoningOverrideOperations(stockPath, [reasoningEdit('stock', 'inherit')], effective, inherited, effective)), []);
+  const changed = { stock: { ...effective.stock, reasoningEfforts: false } };
+  assert.deepEqual(normalize(providerReasoningOverrideOperations(stockPath,
+    [reasoningEdit('stock', 'custom', { high: 'base', off: null })], changed, inherited, changed)), [
+    { op: 'unset', path: reasoningPath('stock') },
+  ], 'choosing the inherited mapping again restores it rather than writing another copy');
+});
+
+test('stock reasoning operations skip untouched rows, unchanged false values and unsafe model IDs', () => {
+  const saved = { unchanged: { reasoningEfforts: false } };
+  const rows = [
+    providerModelDraftRow({ id: 'untouched', reasoningEfforts: false }, 'untouched'),
+    reasoningEdit('unchanged', 'disabled'),
+    ...['', ' ', '__proto__', 'prototype', 'constructor'].map(id => reasoningEdit(id, 'disabled')),
+  ];
+  assert.deepEqual(normalize(providerReasoningOverrideOperations(stockPath, rows, saved, undefined, saved)), []);
+});
 
 test('implicit stock models require the complete installed IDs, not platform candidates or empty arrays', () => {
   const baseline = ['native-not-in-platform-list', 'shared'];

@@ -56,6 +56,31 @@ test('untouched input metadata is preserved even when draft checkboxes recognize
   assert.deepEqual(model.input, ['text', 'future-modality', 'image']);
 });
 
+test('saving a mapped explicit model does not rewrite reasoning on unedited or unverified sibling models', () => {
+  const sources = [
+    { id: 'edited', input: ['text'], compat: { supportsStore: false } },
+    { id: 'future', reasoningEfforts: { futureLevel: ' vendor-wire ' }, maxTokens: 1000 },
+    { id: 'disabled', reasoningEfforts: false },
+    { id: 'inherited' },
+  ];
+  const rows = sources.map((model, index) => providerModelDraftRow(model, `draft-${index}`));
+  const values = [
+    { ...rows[0], reasoningMode: 'custom', reasoningEntries: { off: null, high: '  vendor-high  ' }, reasoningTouched: true },
+    { ...rows[1], name: 'Edited name only', nameTouched: true },
+    ...rows.slice(2),
+  ].map(providerModelDraftValue);
+  assert.deepEqual(normalized(values), [
+    { ...sources[0], reasoningEfforts: { off: null, high: 'vendor-high' } },
+    { ...sources[1], name: 'Edited name only' },
+    ...sources.slice(2),
+  ]);
+  assert.equal(values[1].reasoningEfforts, sources[1].reasoningEfforts, 'untouched mapping must not be normalized');
+  assert.equal(Object.hasOwn(values[3], 'reasoningEfforts'), false);
+  for (const value of values) {
+    for (const field of ['draftKey', 'reasoningMode', 'reasoningEntries', 'reasoningTouched']) assert.equal(Object.hasOwn(value, field), false, field);
+  }
+});
+
 test('edited known fields are trimmed/converted while unrelated metadata and original drafts stay intact', () => {
   const model = { id: 'old-id', name: 'Old Name', contextWindow: 8000, maxTokens: 1024, input: ['text'], compat: { marker: 'keep' } };
   const original = providerModelDraftRow(model, 'draft-edit-3');

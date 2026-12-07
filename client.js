@@ -161,6 +161,34 @@ window.__ModuleLoader__.load({
         return { kind: 'refused' };
       }
     }
+    async function requestProviderReasoningModels(baseURI, fetcher, provider, signal) {
+      if (!preparableCatalogModelId(provider)) return null;
+      try {
+        const url = new URL('api/provider-quota-model-reasoning', baseURI);
+        url.searchParams.set('provider', provider);
+        const response = await fetcher(url, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+          signal, headers: { Accept: 'application/json' } });
+        if (!response.ok) return null;
+        const data = await response.json();
+        signal.throwIfAborted();
+        if (!Array.isArray(data?.models) || data.models.length > 10000) return null;
+        const models = new Map();
+        const levels = value => Array.isArray(value) && value.length <= 16 && value.every(item => typeof item === 'string' && /^[a-z][a-z0-9]{0,31}$/.test(item))
+          ? [...new Set(value)] : null;
+        const mapping = value => Object.fromEntries(Object.entries(value ?? {}).filter(([key, wire]) => /^[a-z][a-z0-9]{0,31}$/.test(key)
+          && !['constructor', 'prototype'].includes(key) && (key === 'off' && wire === null || typeof wire === 'string' && wire.length <= 128 && !/[\u0000-\u001f\u007f]/.test(wire))).slice(0, 16));
+        for (const model of data.models) {
+          if (!validCatalogModelId(model?.id) || models.has(model.id)) continue;
+          models.set(model.id, {
+            id: model.id, name: typeof model.name === 'string' && model.name.length <= 512 ? model.name : model.id,
+            status: model.status, editable: model.editable === true, wireMode: model.wireMode,
+            levels: levels(model.levels), inheritedLevels: levels(model.inheritedLevels), effectiveLevels: levels(model.effectiveLevels),
+            reasoningLevelMap: mapping(model.reasoningLevelMap), inheritedReasoningLevelMap: mapping(model.inheritedReasoningLevelMap),
+          });
+        }
+        return models;
+      } catch { return null; }
+    }
     function isBundledProviderCatalog(entry, path) {
       return entry.settingsNs === 'llm-pi-ai' && entry.declared === false && path.length === 2 && path[0] === 'providers' && path[1] === entry.provider;
     }
@@ -168,6 +196,20 @@ window.__ModuleLoader__.load({
       return isBundledProviderCatalog(entry, path) && (entry.baseURLEnv === undefined || Array.isArray(entry.baseURLEnv) && entry.baseURLEnv.length === 0)
         && profile.api === undefined && profile.baseURL === undefined
         && (profile.headers === undefined || profile.headers && typeof profile.headers === 'object' && !Array.isArray(profile.headers) && Object.keys(profile.headers).length === 0);
+    }
+    function modelRouteCredentialPanel(row) {
+      const entry = row?.entry;
+      // Host still checks the endpoint, auth overrides, and route activation.
+      return entry?.provider === 'openai-codex' && Array.isArray(row.path) && isBundledProviderCatalog(entry, row.path) ? 'codex' : null;
+    }
+    function billingRoutesForQuotaGroup(group) {
+      // `kind` is assigned by the Host after resolving the actual endpoint.
+      // An OAuth subscription or a relay doesn't constitute a Costs API route.
+      return group?.key === 'openai' ? group.routes.filter(row => row.kind === 'openai') : [];
+    }
+    function providerLeaveDecision(states) {
+      if (states.some(state => state?.busy)) return 'blocked';
+      return states.some(state => state?.dirty) ? 'confirm' : 'leave';
     }
     function hasProviderModelOverrides(...values) {
       return values.some(value => value !== undefined && (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > 0));
@@ -244,17 +286,66 @@ window.__ModuleLoader__.load({
     // A selected level with a blank API value follows the official form's
     // same-name default. A nullable off is kept as the separate protocol default.
     function providerReasoningWireValue(level, value) {
-      return typeof value === 'string' && !value.trim() ? level : value;
+      return typeof value === 'string' ? value.trim() || level : value;
     }
-    function providerReasoningIssue(rows, capability, checkProtocolChange = false) {
+    function verifiedModelReasoningCapability(schemaCapability, metadata) {
+      if (!schemaCapability || metadata?.status !== 'verified' || metadata.editable !== true
+        || !['same-name', 'mapped'].includes(metadata.wireMode) || !Array.isArray(metadata.levels)) return null;
+      const levelsOnly = schemaCapability.levelsOnly || metadata.wireMode === 'same-name';
+      const levelMap = metadata.reasoningLevelMap ?? {};
+      const inheritedLevelMap = metadata.inheritedReasoningLevelMap ?? {};
+      const levels = schemaCapability.levels.filter(level => metadata.levels.includes(level)
+        && (levelsOnly || Object.hasOwn(levelMap, level) || Object.hasOwn(inheritedLevelMap, level)));
+      if (!levels.some(level => level !== 'off')) return null;
+      return { levels, levelsOnly, allowBlankOff: schemaCapability.allowBlankOff, levelMap, inheritedLevelMap };
+    }
+    function verifiedReasoningWires(capability, level) {
+      if (capability.levelsOnly) return [level];
+      return [...new Set([capability.levelMap?.[level], capability.inheritedLevelMap?.[level]].filter(wire =>
+        typeof wire === 'string' && wire.length > 0 || wire === null && level === 'off' && capability.allowBlankOff))];
+    }
+    function providerReasoningValue(row) {
+      if (row.reasoningMode === 'disabled') return false;
+      if (row.reasoningMode === 'custom') return Object.fromEntries(Object.entries(row.reasoningEntries).map(([level, wire]) => [level, providerReasoningWireValue(level, wire)]));
+      return undefined;
+    }
+    function sameProviderReasoning(left, right) {
+      if (left === right) return true;
+      if (!left || !right || typeof left !== 'object' || typeof right !== 'object' || Array.isArray(left) || Array.isArray(right)) return false;
+      const keys = Object.keys(left);
+      return keys.length === Object.keys(right).length && keys.every(key => Object.hasOwn(right, key) && left[key] === right[key]);
+    }
+    function providerReasoningOverrideOperations(path, rows, userOverrides, inheritedOverrides, effectiveOverrides) {
+      const ops = [];
+      const own = (value, key) => value && Object.hasOwn(value, key);
+      const field = 'reasoningEfforts';
+      for (const row of rows) {
+        if (!row.reasoningTouched || !validCatalogModelId(row.id) || ['__proto__', 'constructor', 'prototype'].includes(row.id)
+          || !['inherit', 'disabled', 'custom'].includes(row.reasoningMode)) continue;
+        const modelPath = [...path, 'modelOverrides', row.id];
+        const user = own(userOverrides, row.id) ? userOverrides[row.id] : undefined;
+        const inherited = own(inheritedOverrides, row.id) ? inheritedOverrides[row.id] : undefined;
+        const effective = own(effectiveOverrides, row.id) ? effectiveOverrides[row.id] : undefined;
+        const value = providerReasoningValue(row);
+        if (value === undefined || own(user, field) && sameProviderReasoning(value, inherited?.[field])) {
+          if (own(user, field) && !sameProviderReasoning(user[field], inherited?.[field])) {
+            ops.push({ op: 'unset', path: Object.keys(user).some(key => key !== field) ? [...modelPath, field] : modelPath });
+          }
+        } else if (!sameProviderReasoning(value, effective?.[field])) ops.push({ op: 'set', path: [...modelPath, field], value });
+      }
+      return ops;
+    }
+    function providerReasoningIssue(rows, capabilities, checkProtocolChange = false, canRestore) {
       const index = rows.findIndex(row => {
+        const capability = typeof capabilities === 'function' ? capabilities(row) : capabilities;
         if (!row.reasoningTouched && !(checkProtocolChange && capability?.levelsOnly && row.reasoningMode === 'custom')) return false;
+        if (row.reasoningMode === 'inherit' && canRestore?.(row)) return false;
         if (!capability || !['inherit', 'disabled', 'custom'].includes(row.reasoningMode)) return true;
         if (row.reasoningMode !== 'custom') return false;
         const efforts = Object.entries(row.reasoningEntries);
         return !efforts.some(([level]) => level !== 'off') || efforts.some(([level, value]) => {
           const wire = row.reasoningTouched ? providerReasoningWireValue(level, value) : value;
-          return !capability.levels.includes(level) || (capability.levelsOnly ? wire !== level
+          return !capability.levels.includes(level) || (capability.levelMap ? !verifiedReasoningWires(capability, level).includes(wire) : capability.levelsOnly ? wire !== level
             : wire === null ? level !== 'off' || !capability.allowBlankOff : typeof wire !== 'string' || !wire.trim());
         });
       });
@@ -325,9 +416,9 @@ window.__ModuleLoader__.load({
       }
       if (row.inputTouched) { if (row.modalities.length) value.input = [...row.modalities]; else delete value.input; }
       if (row.reasoningTouched) {
-        if (row.reasoningMode === 'inherit') delete value.reasoningEfforts;
-        else if (row.reasoningMode === 'disabled') value.reasoningEfforts = false;
-        else if (row.reasoningMode === 'custom') value.reasoningEfforts = Object.fromEntries(Object.entries(row.reasoningEntries).map(([level, wire]) => [level, providerReasoningWireValue(level, wire)]));
+        const efforts = providerReasoningValue(row);
+        if (efforts === undefined) delete value.reasoningEfforts;
+        else value.reasoningEfforts = efforts;
       }
       return value;
     }
@@ -628,26 +719,26 @@ window.__ModuleLoader__.load({
         balance: '可用余额', recharge: '充值余额', bonus: '赠送余额', rolling: '五小时', weekly: '周限', monthly: '月度', mcp: 'MCP 工具', quota: '额度窗口',
         used: '已用', left: '剩余', credits: '积分', codexCredits: 'Credits 余额', codexCreditsUnlimited: '不限额', codexCreditsAvailable: '可用（余额未提供）', codexCreditsUnavailable: '无可用 Credits', codexCreditsNotProvided: '未提供', codexCreditsNote: '账户用量积分，可能与其他功能共享；非 OpenAI API 余额。', tokens: 'Tokens', requests: '次', percent: '百分比', next: '重置于', updated: '更新于', stale: '数据已过期', staleDetail: '查询未成功，以下为上次成功数据。', never: '尚无成功数据', dashboard: '官方控制台', 'zai-api-billing-dashboard': '账单控制台', 'zai-plan-dashboard': '套餐用量',
         healthy: '正常', low: '额度偏低', exhausted: '额度不足', queryError: '查询异常', unavailable: '暂不可用', 'zai-api-status-only-short': '普通 API（非套餐）', partial: '部分额度', scope: '统计范围', organizationShort: '组织总额', apiKeyBreakdown: '按 API Key 细分', apiKey: 'Key', apiKeyName: 'Key 名称', apiKeyUnattributed: '组织级 / 未归属', apiSpend: 'API 支出', rangeLabel: '范围', spendRange: 'API 支出时间范围', rangeAnnouncement: '所选时间范围', range0d: '0d', range1d: '1d', range7d: '7d', range30d: '30d', completeUtcDays: '0d 为 UTC 今日（00:00 至查询时刻）；1d 为昨天，7d/30d 为截至昨天的完整 UTC 日。', costsLag: 'OpenAI Costs 数据可能延迟或回填，因此今日及已结束 UTC 日的支出都可能变化；这不是预付余额，也不包含 ChatGPT/Codex 订阅。', opencodeGo: 'OpenCode Go', glmApi: 'GLM 标准 API', minimaxPlan: 'MiniMax M Plan', zaiPlan: 'GLM Coding · 国际', 'minimax-plan': 'MiniMax 官方套餐额度接口', resourcePackages: '资源包', packageActive: '有效', packageExpired: '已过期', packageUnknown: '状态未知', expires: '到期时间', expiresServerLocal: '到期时间（提供商本地时间，未提供时区）', suitableModel: '适用模型', suitableScene: '适用场景', spentTotal: '累计支出', accountTotal: '账户总余额', 'opencode-go-only': '当前配置是通用 OpenCode Zen 路由；用量端点仅支持 OpenCode Go 订阅。请配置内置 opencode-go 路由。', kindBalance: '余额', kindSpend: 'API 支出', kindPlan: '订阅', kindOther: '查询状态', availableBalance: '可用余额', packageBalance: '资源包余量', expiredPackageBalance: '过期包余量（不可用）', frozenBalance: '冻结余额',
-        ok: '已更新', unsupported: '尚不支持此提供商或中转端点；不会自动向官方发送其凭据。', 'zai-api-status-only': '这是 Z.AI 国际普通 API 路由（/api/paas/v4），不是 Coding Plan，因此不会查询 Coding Plan 订阅额度。国际站普通 API 账户接口尚未验证；请在对应控制台查看。', 'admin-key-required': '未找到 Admin Key。请在「额度」中选择 OpenAI 后输入并保存；不会使用模型调用 Key 查询费用。', 'invalid-admin-key': 'Admin Key 格式无效，需要 sk-admin- 开头的组织管理密钥；不会回退到其他密钥。', 'admin-credential-error': 'DSH 凭据服务暂不可用；请稍后重试。', adminTitle: 'OpenAI Admin Key', adminIntro: '用于查询 OpenAI 官方组织支出及可选的 API Key 名称。该凭据独立保存在 DSH 安全凭据存储中，不会替代模型调用 Key。', adminHowToGetKey: '在 OpenAI Platform 的 Organization → Settings → Admin keys 中创建（需组织所有者权限）：', adminGetKeyLink: '打开 Admin Key 设置页', adminChecking: '正在读取 Admin Key 配置状态…', adminKeyLabel: 'Admin Key', adminKeyPlaceholder: '输入 sk-admin-… 组织管理密钥', adminConfigured: '已配置 OpenAI Admin Key；出于安全考虑不会显示密钥内容。', adminMissing: '尚未配置 Admin Key。', adminSourceCredential: '当前从 DSH 凭据服务读取。', adminSave: '安全保存 Admin Key', adminSaved: 'Admin Key 已保存并确认可用。', adminSaveFailed: '未能确认 Admin Key 已安全保存，请刷新状态后重试。', adminUseOfficial: '仅官方 OpenAI API 路由可使用此设置。花费显示组织总支出，不按单一模型路由归因。', spendShort: '本月支出', organization: '整个组织，非当前路由专属', noRecords: '该时间段暂无账单记录', 'official-costs': 'OpenAI 官方 Costs API',
-        'missing-credential': '未找到该路由使用的有效 API Key，请检查模型设置。', 'unsupported-auth': '此认证方式暂不支持。Codex 仅支持内置 openai-codex 的订阅授权，请检查「设置 → Codex 授权」；不会读取其他授权记录或猜测认证方式。', unauthorized: '认证失败（401），请检查该区域的 API Key。', forbidden: '无查询权限（403），请检查账户与套餐。', 'rate-limited': '提供商限流，已暂停重试约 2 分钟。', timeout: '查询超时，稍后可重试。', network: '无法连接提供商，请检查网络。', 'network-connect': '无法建立到 OpenCode Go 用量接口的请求连接。', 'network-read': '已收到 OpenCode Go 响应，但读取响应流时连接中断。', 'invalid-response': '额度响应暂无法识别，请以官方控制台为准。', upstream: '提供商查询失败或尚未订阅，请以官方控制台为准。',
+        ok: '已更新', unsupported: '尚不支持此提供商或中转端点；不会自动向官方发送其凭据。', 'zai-api-status-only': '这是 Z.AI 国际普通 API 路由（/api/paas/v4），不是 Coding Plan，因此不会查询 Coding Plan 订阅额度。国际站普通 API 账户接口尚未验证；请在对应控制台查看。', 'admin-key-required': '未找到 Admin Key。请在「额度 → OpenAI」的组织账单区域输入并保存；不会使用模型调用 Key 查询费用。', 'invalid-admin-key': 'Admin Key 格式无效，需要 sk-admin- 开头的组织管理密钥；不会回退到其他密钥。', 'admin-credential-error': 'DSH 凭据服务暂不可用；请稍后重试。', adminTitle: 'OpenAI Admin Key', adminIntro: '用于查询 OpenAI 官方组织支出及可选的 API Key 名称。该凭据独立保存在 DSH 安全凭据存储中，不会替代模型调用 Key。', adminHowToGetKey: '在 OpenAI Platform 的 Organization → Settings → Admin keys 中创建（需组织所有者权限）：', adminGetKeyLink: '打开 Admin Key 设置页', adminChecking: '正在读取 Admin Key 配置状态…', adminKeyLabel: 'Admin Key', adminKeyPlaceholder: '输入 sk-admin-… 组织管理密钥', adminConfigured: '已配置 OpenAI Admin Key；出于安全考虑不会显示密钥内容。', adminMissing: '尚未配置 Admin Key。', adminSourceCredential: '当前从 DSH 凭据服务读取。', adminSave: '安全保存 Admin Key', adminSaved: 'Admin Key 已保存并确认可用。', adminSaveFailed: '未能确认 Admin Key 已安全保存，请刷新状态后重试。', adminUseOfficial: '仅官方 OpenAI API 路由可使用此设置。花费显示组织总支出，不按单一模型路由归因。', spendShort: '本月支出', organization: '整个组织，非当前路由专属', noRecords: '该时间段暂无账单记录', 'official-costs': 'OpenAI 官方 Costs API',
+        'missing-credential': '未找到该路由使用的有效 API Key，请检查模型设置。', 'unsupported-auth': '此认证方式暂不支持。Codex 仅支持内置 openai-codex 的订阅授权，请检查「模型 → OpenAI → openai-codex」；不会读取其他授权记录或猜测认证方式。', unauthorized: '认证失败（401），请检查该区域的 API Key。', forbidden: '无查询权限（403），请检查账户与套餐。', 'rate-limited': '提供商限流，已暂停重试约 2 分钟。', timeout: '查询超时，稍后可重试。', network: '无法连接提供商，请检查网络。', 'network-connect': '无法建立到 OpenCode Go 用量接口的请求连接。', 'network-read': '已收到 OpenCode Go 响应，但读取响应流时连接中断。', 'invalid-response': '额度响应暂无法识别，请以官方控制台为准。', upstream: '提供商查询失败或尚未订阅，请以官方控制台为准。',
         'account-changed': '账户身份正在更新，本次余额已丢弃；请稍后刷新。', serviceError: '额度服务暂不可用，请刷新页面后重试。', 'official-balance': '官方余额 API', 'glm-standard-api': 'GLM 普通 API 账户与资源包接口', 'provider-monitor': '提供商监控端点 · 个人套餐', 'zai-plan-usage': 'Z.AI 官方 Coding Plan 配额接口', 'harness-account': 'Harness 账户服务', 'opencode-usage': 'OpenCode 官方用量接口', none: '暂未查询',
-        colorsTab: '设置', providerSettingsTab: '额度', providerManagerTab: '模型', providerSettingsTitle: '按提供商查看额度', providerSettingsIntro: '点击提供商查看额度状态和已配置路由。提供商配置、模型目录和 API Key 请在「模型」标签中管理。高级设置仍在官方「模型」页。', providerSettingsBack: '返回提供商列表', providerRoutes: '已配置路由', lowestRemaining: '最低剩余额度', routesNeedAttention: '需关注路由', providerNoQuota: '暂无百分比配额', providerAdditionalSettings: '其他设置', providerSettingsNoExtra: '此提供商暂无可在本页编辑的额外设置。', companyOpenAI: 'OpenAI', companyDeepSeek: 'DeepSeek', companyGlm: 'GLM / Z.AI', companyMiniMax: 'MiniMax', companyOpenCode: 'OpenCode', companyOther: '其他 / 自定义', settingsTitle: '订阅颜色阈值', settingsIntro: '在此直接调整数值并保存，无需编辑配置文件。每个订阅窗口独立计算，现金余额颜色不受影响。', greenMin: '绿色最低剩余百分比', orangeMin: '橙色最低剩余百分比', thresholdRules: '剩余 ≥ 绿色阈值为绿色；否则剩余 ≥ 橙色阈值为橙色；其余为红色。颜色固定跟随主题，不可编辑。', save: '保存设置', defaults: '恢复默认到草稿', saved: '设置已保存并回读确认。', settingsLoading: '正在读取设置…', readOnly: '当前配置不可写；可以查看，但不能保存。', settingsRefresh: '重新载入已保存值', defaultsNote: '默认绿色 50%、橙色 25%。恢复默认只修改草稿，仍需点击保存。',
+        providerLeaveTitle: '放弃未保存的更改？', providerLeaveDescription: '草稿中的更改不会保存，已保存的配置不受影响。', providerLeaveKeep: '继续编辑', providerLeaveDiscard: '放弃更改并继续', providerLeaveBusy: '操作正在提交，请完成后再切换。', providerSettingsCodexMoved: 'Codex 登录在「模型 → OpenAI → openai-codex」中管理。', colorsTab: '设置', providerSettingsTab: '额度', providerManagerTab: '模型', providerSettingsTitle: '按提供商查看额度', providerSettingsIntro: '点击提供商查看额度状态和已配置路由。提供商配置、模型目录和 API Key 请在「模型」标签中管理。高级设置仍在官方「模型」页。', providerSettingsBack: '返回提供商列表', providerRoutes: '已配置路由', lowestRemaining: '最低剩余额度', routesNeedAttention: '需关注路由', providerNoQuota: '暂无百分比配额', providerAdditionalSettings: '其他设置', providerSettingsNoExtra: '此提供商暂无可在本页编辑的额外设置。', companyOpenAI: 'OpenAI', companyDeepSeek: 'DeepSeek', companyGlm: 'GLM / Z.AI', companyMiniMax: 'MiniMax', companyOpenCode: 'OpenCode', companyOther: '其他 / 自定义', settingsTitle: '订阅颜色阈值', settingsIntro: '在此直接调整数值并保存，无需编辑配置文件。每个订阅窗口独立计算，现金余额颜色不受影响。', greenMin: '绿色最低剩余百分比', orangeMin: '橙色最低剩余百分比', thresholdRules: '剩余 ≥ 绿色阈值为绿色；否则剩余 ≥ 橙色阈值为橙色；其余为红色。颜色固定跟随主题，不可编辑。', save: '保存设置', defaults: '恢复默认到草稿', saved: '设置已保存并回读确认。', settingsLoading: '正在读取设置…', readOnly: '当前配置不可写；可以查看，但不能保存。', settingsRefresh: '重新载入已保存值', defaultsNote: '默认绿色 50%、橙色 25%。恢复默认只修改草稿，仍需点击保存。',
         'invalid-thresholds': '请输入非空整数，满足 0 ≤ 橙色阈值 < 绿色阈值 ≤ 100。', 'settings-unavailable': '额度设置暂不可用，请重新载入后重试。', 'settings-conflict': '设置已变化，保存未获确认。请重新载入后重试。', 'save-failed': '保存未获确认，请重新载入检查实际已保存值。', settingsForbidden: '设置校验已过期或无写入权限，请重新载入后重试。',
-        'codex-usage': 'Codex 订阅用量', 'codex-auth-required': '尚未保存 Codex 订阅授权，请在「设置 → Codex 授权」中登录。', 'codex-auth-expired': 'Codex 订阅授权已过期。可正常使用内置 openai-codex 模型让原生适配器续期，或前往「设置 → Codex 授权」重新登录；本插件不会自动续期或发起推理。',
+        'codex-usage': 'Codex 订阅用量', 'codex-auth-required': '尚未保存 Codex 订阅授权，请在「模型 → OpenAI → openai-codex」中登录。', 'codex-auth-expired': 'Codex 订阅授权已过期。可正常使用内置 openai-codex 模型让原生适配器续期，或前往「模型 → OpenAI → openai-codex」重新登录；本插件不会自动续期或发起推理。',
         note: '余额 / 额度约 2 分钟刷新，组织费用缓存 15 分钟。隐藏页面时暂停；密钥仅在 Host 使用。', notFound: '当前提供商尚无额度数据', counts: '用量 / 总额', sourceDetails: '数据说明', route: '提供商路由', exact: '精确金额', cnPlan: 'GLM Coding · 国内', accountName: 'DeepSeek 登录账户',
       },
       en: {
         providerManagerCatalogGroupingSource: 'Built-in model catalog; for grouping only',
         title: 'DSH Quota+', subtitle: 'Quota and usage dashboard; multi-provider model management that extends DSH’s official authorization, model selection and reasoning effort.', refresh: 'Refresh all', refreshOne: 'Refresh', loading: 'Checking…', empty: 'No configured providers found. Add one in the Models tab or official Models settings.',
-        colorsTab: 'Settings', providerSettingsTab: 'Quotas', providerManagerTab: 'Models', providerSettingsTitle: 'Quotas by provider', providerSettingsIntro: 'Select a provider to review quota status and configured routes. Manage provider configurations, model catalogs, and API keys on the Models tab. Advanced settings remain on the official Models page.', providerSettingsBack: 'Back to providers', providerRoutes: 'Configured routes', lowestRemaining: 'Lowest remaining quota', routesNeedAttention: 'Routes needing attention', providerNoQuota: 'No percentage quota available', providerAdditionalSettings: 'Additional settings', providerSettingsNoExtra: 'There are no additional settings for this provider here.', companyOpenAI: 'OpenAI', companyDeepSeek: 'DeepSeek', companyGlm: 'GLM / Z.AI', companyMiniMax: 'MiniMax', companyOpenCode: 'OpenCode', companyOther: 'Other / custom', settingsTitle: 'Subscription color thresholds', settingsIntro: 'Edit and save the values here without opening a configuration file. Each subscription window is evaluated independently; cash colors are unchanged.', greenMin: 'Minimum remaining percentage for green', orangeMin: 'Minimum remaining percentage for orange', thresholdRules: 'Remaining ≥ green threshold is green; otherwise remaining ≥ orange threshold is orange; the rest is red. Colors are fixed theme colors and cannot be edited.', save: 'Save settings', defaults: 'Restore defaults to draft', saved: 'Settings saved and confirmed by reading them back.', settingsLoading: 'Loading settings…', readOnly: 'This configuration is read-only. Values can be viewed but not saved.', settingsRefresh: 'Reload saved values', defaultsNote: 'Defaults are green 50%, orange 25%. Restoring defaults only edits the draft; click Save to persist.',
+        providerLeaveTitle: 'Discard unsaved changes?', providerLeaveDescription: 'Draft changes will be lost. Saved settings are not affected.', providerLeaveKeep: 'Keep editing', providerLeaveDiscard: 'Discard and continue', providerLeaveBusy: 'An update is in progress. Wait for it to finish before leaving.', providerSettingsCodexMoved: 'Manage Codex sign-in under Models → OpenAI → openai-codex.', colorsTab: 'Settings', providerSettingsTab: 'Quotas', providerManagerTab: 'Models', providerSettingsTitle: 'Quotas by provider', providerSettingsIntro: 'Select a provider to review quota status and configured routes. Manage provider configurations, model catalogs, and API keys on the Models tab. Advanced settings remain on the official Models page.', providerSettingsBack: 'Back to providers', providerRoutes: 'Configured routes', lowestRemaining: 'Lowest remaining quota', routesNeedAttention: 'Routes needing attention', providerNoQuota: 'No percentage quota available', providerAdditionalSettings: 'Additional settings', providerSettingsNoExtra: 'There are no additional settings for this provider here.', companyOpenAI: 'OpenAI', companyDeepSeek: 'DeepSeek', companyGlm: 'GLM / Z.AI', companyMiniMax: 'MiniMax', companyOpenCode: 'OpenCode', companyOther: 'Other / custom', settingsTitle: 'Subscription color thresholds', settingsIntro: 'Edit and save the values here without opening a configuration file. Each subscription window is evaluated independently; cash colors are unchanged.', greenMin: 'Minimum remaining percentage for green', orangeMin: 'Minimum remaining percentage for orange', thresholdRules: 'Remaining ≥ green threshold is green; otherwise remaining ≥ orange threshold is orange; the rest is red. Colors are fixed theme colors and cannot be edited.', save: 'Save settings', defaults: 'Restore defaults to draft', saved: 'Settings saved and confirmed by reading them back.', settingsLoading: 'Loading settings…', readOnly: 'This configuration is read-only. Values can be viewed but not saved.', settingsRefresh: 'Reload saved values', defaultsNote: 'Defaults are green 50%, orange 25%. Restoring defaults only edits the draft; click Save to persist.',
         'invalid-thresholds': 'Enter non-empty integers satisfying 0 ≤ orange < green ≤ 100.', 'settings-unavailable': 'Quota settings are unavailable. Reload and try again.', 'settings-conflict': 'Settings changed; saving was not confirmed. Reload and try again.', 'save-failed': 'Saving was not confirmed. Reload to check the actual saved values.', settingsForbidden: 'The settings check expired or write access is unavailable. Reload and try again.',
-        'codex-usage': 'Codex subscription usage', 'codex-auth-required': 'No Codex subscription grant is saved. Sign in under Settings → Codex authorization.', 'codex-auth-expired': 'The Codex grant expired. Normal use of the built-in openai-codex model lets its native adapter renew it, or sign in again under Settings → Codex authorization. This plugin never refreshes grants or sends inference probes.',
+        'codex-usage': 'Codex subscription usage', 'codex-auth-required': 'No Codex subscription grant is saved. Sign in under Models → OpenAI → openai-codex.', 'codex-auth-expired': 'The Codex grant expired. Normal use of the built-in openai-codex model lets its native adapter renew it, or sign in again under Models → OpenAI → openai-codex. This plugin never refreshes grants or sends inference probes.',
         api: 'API balances & spend', subscription: 'Subscriptions', account: 'App account', current: 'Current provider quota', details: 'Quota details', close: 'Close quota details',
         balance: 'Available balance', recharge: 'Recharge balance', bonus: 'Bonus balance', rolling: '5-hour', weekly: 'Weekly limit', monthly: 'Monthly', mcp: 'MCP tools', quota: 'Quota window', used: 'Used', left: 'Left', credits: 'credits', codexCredits: 'Credits balance', codexCreditsUnlimited: 'Unlimited', codexCreditsAvailable: 'Available · balance not provided', codexCreditsUnavailable: 'No available credits', codexCreditsNotProvided: 'Not provided', codexCreditsNote: 'Account usage credits may be shared with other features; not an OpenAI API balance.', tokens: 'tokens', requests: 'requests', percent: 'percent', next: 'Reset at', updated: 'Updated', stale: 'Stale data', staleDetail: 'The query failed. Showing the last successful data.', never: 'No successful data yet', dashboard: 'Official dashboard', 'zai-api-billing-dashboard': 'Billing console', 'zai-plan-dashboard': 'Plan usage',
         healthy: 'Healthy', low: 'Running low', exhausted: 'Quota low', queryError: 'Query failed', unavailable: 'Unavailable', 'zai-api-status-only-short': 'Standard API · no plan quota', partial: 'Partial quota', scope: 'Scope', organizationShort: 'Organization', apiKeyBreakdown: 'By API key', apiKey: 'Key', apiKeyName: 'Key name', apiKeyUnattributed: 'Organization-level / unattributed', apiSpend: 'API spend', rangeLabel: 'Range', spendRange: 'API spend range', rangeAnnouncement: 'Selected range', range0d: '0d', range1d: '1d', range7d: '7d', range30d: '30d', completeUtcDays: '0d is today in UTC (00:00 through query time); 1d is yesterday, and 7d/30d are complete UTC days ending yesterday.', costsLag: 'OpenAI Costs data may lag or be backfilled, so today-so-far and completed-day totals may change. This is not a prepaid balance and does not include ChatGPT/Codex subscriptions.', opencodeGo: 'OpenCode Go', glmApi: 'GLM Standard API', minimaxPlan: 'MiniMax M Plan', zaiPlan: 'GLM Coding · Global', 'minimax-plan': 'MiniMax official plan quota API', 'opencode-go-only': 'This is the general OpenCode Zen route; the usage endpoint is only for an OpenCode Go subscription. Configure the built-in opencode-go route.', kindBalance: 'Balance', kindSpend: 'API spend', kindPlan: 'Subscription', kindOther: 'Query status', availableBalance: 'Available balance', frozenBalance: 'Frozen balance', resourcePackages: 'Resource packages', packageActive: 'Active', packageExpired: 'Expired', packageUnknown: 'Status unknown', expires: 'Expires', expiresServerLocal: 'Expires (provider time; timezone unspecified)', suitableModel: 'Suitable models', suitableScene: 'Suitable scene', spentTotal: 'Total spend', accountTotal: 'Account balance', packageBalance: 'Package balance', expiredPackageBalance: 'Expired package balance (not usable)',
-        ok: 'Updated', unsupported: 'This provider or relay endpoint is not supported. Its credentials are not sent to an official provider automatically.', 'zai-api-status-only': 'This is an international Z.AI Standard API route (/api/paas/v4), not a Coding Plan endpoint. Coding Plan quotas are not queried; the international account endpoint has not been verified.', 'admin-key-required': 'No Admin key is configured. Open Provider quotas, select OpenAI, and enter one. Inference keys are never used for billing.', 'invalid-admin-key': 'Invalid Admin key format. An organization key starting with sk-admin- is required; no other key is tried.', 'admin-credential-error': 'The DSH credential service is unavailable. Try again later.', adminTitle: 'OpenAI Admin key', adminIntro: 'Used for official OpenAI organization spend and optional API-key name lookup. Stored separately in the DSH credential store; it never replaces your inference key.', adminHowToGetKey: 'Create one in OpenAI Platform → Organization → Settings → Admin keys (organization owner access required):', adminGetKeyLink: 'Open Admin key settings', adminChecking: 'Checking Admin key configuration…', adminKeyLabel: 'Admin key', adminKeyPlaceholder: 'Enter organization key starting with sk-admin-', adminConfigured: 'OpenAI Admin key configured. Its value is never shown for security.', adminMissing: 'No Admin key is configured.', adminSourceCredential: 'Currently read from DSH credentials.', adminSave: 'Save Admin key securely', adminSaved: 'The Admin key was saved and confirmed.', adminSaveFailed: 'Could not confirm the Admin key was securely saved. Refresh status and try again.', adminUseOfficial: 'Only official OpenAI API routes use this setting. Spend is organization-wide and is not attributed to an individual model route.', spend: 'Month-to-date API spend', spendShort: 'Month to date', organization: 'Entire organization, not exclusive to this route', billingLag: 'Billing data may lag. This is not a prepaid balance and does not include ChatGPT/Codex subscriptions.', noRecords: 'No billing records for this range', period: 'Billing period (UTC)',
+        ok: 'Updated', unsupported: 'This provider or relay endpoint is not supported. Its credentials are not sent to an official provider automatically.', 'zai-api-status-only': 'This is an international Z.AI Standard API route (/api/paas/v4), not a Coding Plan endpoint. Coding Plan quotas are not queried; the international account endpoint has not been verified.', 'admin-key-required': 'No Admin key is configured. Enter one in the organization billing section under Quotas → OpenAI. Inference keys are never used for billing.', 'invalid-admin-key': 'Invalid Admin key format. An organization key starting with sk-admin- is required; no other key is tried.', 'admin-credential-error': 'The DSH credential service is unavailable. Try again later.', adminTitle: 'OpenAI Admin key', adminIntro: 'Used for official OpenAI organization spend and optional API-key name lookup. Stored separately in the DSH credential store; it never replaces your inference key.', adminHowToGetKey: 'Create one in OpenAI Platform → Organization → Settings → Admin keys (organization owner access required):', adminGetKeyLink: 'Open Admin key settings', adminChecking: 'Checking Admin key configuration…', adminKeyLabel: 'Admin key', adminKeyPlaceholder: 'Enter organization key starting with sk-admin-', adminConfigured: 'OpenAI Admin key configured. Its value is never shown for security.', adminMissing: 'No Admin key is configured.', adminSourceCredential: 'Currently read from DSH credentials.', adminSave: 'Save Admin key securely', adminSaved: 'The Admin key was saved and confirmed.', adminSaveFailed: 'Could not confirm the Admin key was securely saved. Refresh status and try again.', adminUseOfficial: 'Only official OpenAI API routes use this setting. Spend is organization-wide and is not attributed to an individual model route.', spend: 'Month-to-date API spend', spendShort: 'Month to date', organization: 'Entire organization, not exclusive to this route', billingLag: 'Billing data may lag. This is not a prepaid balance and does not include ChatGPT/Codex subscriptions.', noRecords: 'No billing records for this range', period: 'Billing period (UTC)',
         'official-costs': 'Official OpenAI Costs API',
-        'missing-credential': 'No valid API key was found for this route. Check Models settings.', 'unsupported-auth': 'This authentication method is unsupported. Codex requires the built-in openai-codex subscription grant; check Settings → Codex authorization. Other grants are not read and authentication is never guessed.', unauthorized: 'Authentication failed (401). Check the key and region.', forbidden: 'Quota access denied (403). Check the account and plan.', 'rate-limited': 'Rate limited. Retrying is paused for about 2 minutes.', timeout: 'The quota query timed out. Try again later.', network: 'Could not reach the provider. Check the network.', 'network-connect': 'Could not establish the OpenCode Go usage request connection.', 'network-read': 'OpenCode Go responded, but its response stream was interrupted.', 'invalid-response': 'Unrecognized quota response. Check the official dashboard.', upstream: 'Quota query failed or no active plan. Check the official dashboard.',
+        'missing-credential': 'No valid API key was found for this route. Check Models settings.', 'unsupported-auth': 'This authentication method is unsupported. Codex requires the built-in openai-codex subscription grant; check Models → OpenAI → openai-codex. Other grants are not read and authentication is never guessed.', unauthorized: 'Authentication failed (401). Check the key and region.', forbidden: 'Quota access denied (403). Check the account and plan.', 'rate-limited': 'Rate limited. Retrying is paused for about 2 minutes.', timeout: 'The quota query timed out. Try again later.', network: 'Could not reach the provider. Check the network.', 'network-connect': 'Could not establish the OpenCode Go usage request connection.', 'network-read': 'OpenCode Go responded, but its response stream was interrupted.', 'invalid-response': 'Unrecognized quota response. Check the official dashboard.', upstream: 'Quota query failed or no active plan. Check the official dashboard.',
         'account-changed': 'Account identity is changing. This balance was discarded; refresh shortly.', serviceError: 'Quota service is unavailable. Reload the page and try again.', 'official-balance': 'Official balance API', 'glm-standard-api': 'GLM Standard API account and package endpoints', 'provider-monitor': 'Provider monitor · Personal plan', 'zai-plan-usage': 'Official Z.AI Coding Plan quota API', 'harness-account': 'Harness account service', 'opencode-usage': 'OpenCode usage API', none: 'Not queried', note: 'Balances / quotas refresh about every 2 minutes; organization costs cache for 15 minutes. Paused while hidden. Keys stay on the Host.', notFound: 'No quota data for the current provider', counts: 'Used / total', sourceDetails: 'Data details', route: 'Provider route', exact: 'Exact amount', cnPlan: 'GLM Coding · China', accountName: 'DeepSeek account',
       },
     };
@@ -697,8 +788,13 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
         providerManagerUiProtocolRequired: '请选择此路由使用的协议。', providerManagerUiKeyRequired: '此协议必须提供 API Key。', providerManagerUiModelsRequired: '至少添加一个模型。', providerManagerUiNoModelsYet: '请使用下方的“手动添加模型”按钮添加目录条目。', providerManagerUiNothingToSave: '没有需要保存的更改。',
         providerManagerUiModelIdRequired: '每个模型都需要唯一的 ID。', providerManagerUiDuplicateModel: '模型 ID 重复。',
         providerManagerUiModelCapacityInvalid: '上下文窗口和最大输出 tokens 必须为正整数。', providerManagerUiModelModalitiesInvalid: '输入类型无效。',
-         providerManagerReasoning: '推理档位', providerManagerReasoningInherit: '继承', providerManagerReasoningDisabled: '禁用档位', providerManagerReasoningCustom: '自定义',
-         providerManagerReasoningHelp: '勾选会话可选档位。平台参数留空时默认与档位同名；支持留空的 off 交由协议处理。不会切换当前会话的档位。',
+         providerManagerReasoning: '推理档位', providerManagerReasoningInherit: '继承模型目录', providerManagerReasoningDisabled: '不提供档位', providerManagerReasoningCustom: '自定义可选档位',
+          providerManagerReasoningEffective: '对话可选', providerManagerReasoningDraft: '保存后可选', providerManagerReasoningNone: '无可选档位', providerManagerReasoningUnconfirmed: '档位未确认',
+          providerManagerReasoningReadOnly: '无法确认可编辑的档位，保留现有设置。', providerManagerReasoningRestore: '恢复继承', providerManagerReasoningAdvanced: '高级：平台参数映射',
+          providerManagerReasoningCatalog: '目录内模型的推理档位', providerManagerReasoningCatalogHelp: '展开模型查看档位。保存只修改改过档位的模型，不替换默认模型目录。',
+          providerManagerReasoningSearchMore: '最多显示前 80 个匹配模型，请搜索模型名或 ID 缩小范围。',
+          providerManagerReasoningRouteChanged: '连接或模型 ID 已更改。请撤销这次档位编辑，保存后再确认可选档位。', providerManagerReasoningDiscard: '撤销本次档位编辑', providerManagerReasoningKeepDefault: '必须保留路由已配置的默认档位',
+         providerManagerReasoningHelp: '这里只决定对话里可选哪些档位，不会切换当前会话的档位。「不提供档位」不等于强制服务端停止推理。',
          providerManagerReasoningUnavailable: '以下档位或参数与当前配置不兼容。请移除后重新选择。', providerManagerReasoningRemove: '移除档位',
          providerManagerReasoningWire: '平台参数', providerManagerReasoningOffBlank: '留空使用协议默认行为', providerManagerReasoningInvalid: '至少选择一个非 off 档位，并检查所选档位是否受当前协议支持。',
         providerManagerUiRemoveConfirmNote: '移除只会删除此配置，不会卸载适配器，也不会删除已保存的凭据；如需清除凭据，请前往官方「模型」页单独操作。',
@@ -728,8 +824,13 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
         providerManagerUiProtocolRequired: 'Choose the protocol for this route.', providerManagerUiKeyRequired: 'This protocol requires an API key.', providerManagerUiModelsRequired: 'Add at least one model.', providerManagerUiNoModelsYet: 'Use the button below to add a model to this catalog.', providerManagerUiNothingToSave: 'There are no changes to save.',
         providerManagerUiModelIdRequired: 'Every model needs a unique ID.', providerManagerUiDuplicateModel: 'Model IDs must be unique.',
         providerManagerUiModelCapacityInvalid: 'Context window and maximum output tokens must be positive integers.', providerManagerUiModelModalitiesInvalid: 'Input modalities are invalid.',
-         providerManagerReasoning: 'Reasoning levels', providerManagerReasoningInherit: 'Inherit', providerManagerReasoningDisabled: 'Disable levels', providerManagerReasoningCustom: 'Custom',
-         providerManagerReasoningHelp: 'Select the levels offered in conversations. A blank platform value uses the level name; a blank off value uses protocol defaults when supported. This does not change the current conversation’s level.',
+         providerManagerReasoning: 'Reasoning levels', providerManagerReasoningInherit: 'Inherit model catalog', providerManagerReasoningDisabled: 'Offer no levels', providerManagerReasoningCustom: 'Customize available levels',
+          providerManagerReasoningEffective: 'Available in chats', providerManagerReasoningDraft: 'Available after saving', providerManagerReasoningNone: 'No selectable levels', providerManagerReasoningUnconfirmed: 'Levels not confirmed',
+          providerManagerReasoningReadOnly: 'Editable levels could not be confirmed. Existing settings are kept.', providerManagerReasoningRestore: 'Restore inherited settings', providerManagerReasoningAdvanced: 'Advanced: platform value mapping',
+          providerManagerReasoningCatalog: 'Reasoning levels for catalog models', providerManagerReasoningCatalogHelp: 'Expand a model to view levels. Saving updates only the models you edited and does not replace the default catalog.',
+          providerManagerReasoningSearchMore: 'Showing at most the first 80 matches. Search by model name or ID to narrow the list.',
+          providerManagerReasoningRouteChanged: 'The connection or model ID changed. Discard these level edits and save before checking the available levels again.', providerManagerReasoningDiscard: 'Discard these level edits', providerManagerReasoningKeepDefault: 'Keep the route’s configured default level',
+         providerManagerReasoningHelp: 'This controls which levels chats offer, not the current conversation’s selection. Offering no levels does not force the provider to stop reasoning.',
          providerManagerReasoningUnavailable: 'These levels or values are not supported by the current configuration. Remove them to choose replacements.', providerManagerReasoningRemove: 'Remove level',
          providerManagerReasoningWire: 'Platform value', providerManagerReasoningOffBlank: 'Leave blank for the protocol default', providerManagerReasoningInvalid: 'Select at least one level besides off and check that the selected levels are supported by this protocol.',
         providerManagerUiRemoveConfirmNote: 'Removing this configuration does not uninstall its adapter or clear saved credentials. Clear credentials separately on the official Models page if needed.',
@@ -777,13 +878,13 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
 .pq-codex-panel{margin-top:22px;color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:1.6}.pq-codex-panel h4{font-size:13px;font-weight:600;margin:0 0 5px}.pq-codex-subtitle,.pq-codex-note{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.7;margin:0}.pq-codex-card{margin-top:12px;padding:16px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}.pq-codex-status{font-weight:500;margin:0 0 10px}.pq-codex-auth-status{display:flex;align-items:flex-start;gap:8px;font-size:13px;line-height:1.7;font-weight:500;margin:0 0 10px}.pq-codex-auth-status:before{content:'';flex:none;width:8px;height:8px;margin-top:7px;border-radius:50%;background:currentColor}.pq-codex-auth-status[data-tone=success]{color:var(--dsw-alias-state-success-primary)}.pq-codex-auth-status[data-tone=idle]{color:var(--dsw-alias-label-secondary)}.pq-codex-block,.pq-codex-error{font-size:13px;line-height:1.7;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;margin:10px 0;overflow-wrap:anywhere}.pq-codex-error{color:var(--dsw-alias-state-error-primary)}.pq-codex-block{color:var(--dsw-alias-state-warn-primary)}.pq-codex-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:14px}.pq-codex-button{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;min-height:34px;padding:6px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1);font:inherit;font-size:12px;text-decoration:none;cursor:pointer}.pq-codex-primary{color:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-border-l2)}.pq-codex-button:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}.pq-codex-button:disabled{opacity:.55;cursor:default}.pq-codex-button:focus-visible,.pq-codex-input:focus-visible,.pq-codex-manual summary:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:3px}.pq-codex-code-label{font-size:12px;color:var(--dsw-alias-label-secondary);margin-top:16px}.pq-codex-code{display:inline-block;max-width:100%;padding:8px 10px;border-radius:7px;background:var(--dsw-alias-bg-layer-2);font-size:18px;letter-spacing:.08em;overflow-wrap:anywhere}.pq-codex-manual{margin-top:14px}.pq-codex-manual summary{cursor:pointer;color:var(--dsw-alias-brand-primary)}.pq-codex-input{box-sizing:border-box;width:100%;max-width:560px;min-height:36px;padding:7px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1);font:inherit;font-size:13px}.pq-codex-label{display:block;font-size:12px;margin:10px 0 5px}.pq-codex-card .pq-codex-note{margin-top:8px}
 `;
     const css = `
-.pq-page,.pq-popup{color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:1.55;box-sizing:border-box}.pq-page{width:100%;max-width:820px;padding:24px}.pq-top{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:24px}.pq-page h2{margin:0 0 6px;font-size:20px;font-weight:600}.pq-page h3{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin:24px 0 12px}.pq-group-count{font-size:12px;font-weight:400;color:var(--dsw-alias-label-secondary)}
+.pq-page,.pq-popup{color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:1.55;box-sizing:border-box}.pq-page{width:100%;max-width:820px;padding:24px;--pq-tab-height:2.75rem;isolation:isolate}.pq-top{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:24px}.pq-page h2{margin:0 0 6px;font-size:20px;font-weight:600}.pq-page h3{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin:24px 0 12px}.pq-group-count{font-size:12px;font-weight:400;color:var(--dsw-alias-label-secondary)}
 .pq-muted{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.6}.pq-row{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;padding:18px;margin-bottom:12px;min-width:0}.pq-row-head,.pq-row-title,.pq-tags,.pq-footer,.pq-metric-head{display:flex;align-items:center;gap:10px}.pq-row-head,.pq-footer,.pq-metric-head{justify-content:space-between}.pq-row-title{min-width:0;flex-wrap:wrap}.pq-name{font-size:15px;font-weight:600;overflow-wrap:anywhere}.pq-tags{flex-wrap:wrap;gap:8px;margin-top:12px}.pq-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;font-size:11px;font-weight:500;color:var(--dsw-alias-label-secondary);line-height:18px}.pq-dot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--dsw-alias-state-idle-primary)}.pq-dot[data-tone=success]{background:var(--dsw-alias-state-success-primary)}.pq-dot[data-tone=warn]{background:var(--dsw-alias-state-warn-primary)}.pq-dot[data-tone=error]{background:var(--dsw-alias-state-error-primary)}
 .pq-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:12px;margin-top:16px}.pq-metric{min-width:0;background:var(--dsw-alias-bg-layer-2);border-radius:9px;padding:14px 16px}.pq-metric-label{font-size:12px;color:var(--dsw-alias-label-secondary)}.pq-metric-head .pq-metric-label{min-width:0;overflow-wrap:anywhere}.pq-spend-head{display:flex;align-items:center;justify-content:space-between;gap:8px}.pq-spend-range{display:flex;align-items:center;gap:7px;color:var(--dsw-alias-label-secondary);font-size:12px}.pq-spend-select{max-width:86px;padding:4px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px}.pq-spend-select:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}.pq-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}.pq-amount{font-size:28px;line-height:1.25;font-weight:600;letter-spacing:-.4px;margin:7px 0 10px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.pq-credits-value{font-size:20px;line-height:1.3;font-weight:600;margin:8px 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.pq-credits-state{font-size:16px;line-height:1.4;font-weight:600;margin:8px 0;overflow-wrap:anywhere}.pq-quota-value{font-size:24px;line-height:1.3;font-weight:600;font-variant-numeric:tabular-nums}.pq-quota-value small{font-size:12px;font-weight:400;margin-right:6px;color:var(--dsw-alias-label-secondary)}.pq-track{height:6px;overflow:hidden;background:var(--dsw-alias-border-l1);border-radius:4px;margin:12px 0 8px}.pq-fill{height:100%;border-radius:4px;background:var(--dsw-alias-brand-primary)}.pq-breakdown{display:flex;justify-content:space-between;gap:12px;font-size:12px;color:var(--dsw-alias-label-secondary);margin-top:5px}.pq-breakdown strong{color:var(--dsw-alias-label-primary);font-weight:500;font-variant-numeric:tabular-nums}.pq-breakdown-list{margin-top:10px;display:flex;flex-direction:column;gap:6px}.pq-breakdown-list .pq-breakdown{margin-top:0;padding:8px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;overflow-wrap:anywhere}.pq-scope{font-size:12px;font-weight:500;margin:8px 0}.pq-footnote{font-size:12px;line-height:1.65;color:var(--dsw-alias-label-secondary);margin-top:10px}.pq-success{color:var(--dsw-alias-state-success-primary)}.pq-reset{display:block;font-variant-numeric:tabular-nums}.pq-warn{color:var(--dsw-alias-state-warn-primary)}.pq-error{color:var(--dsw-alias-state-error-primary)}.pq-status{font-size:12px;line-height:1.7;margin:12px 0 0;overflow-wrap:anywhere;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px}.pq-footer{gap:12px;flex-wrap:wrap;margin-top:16px}.pq-link{font-size:12px;color:var(--dsw-alias-brand-primary);text-decoration:none}.pq-link:hover{text-decoration:underline}.pq-meta{font-size:12px;color:var(--dsw-alias-label-secondary);margin-top:12px}.pq-meta summary{cursor:pointer;width:max-content}.pq-meta dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:5px 12px;margin:10px 0 0}.pq-meta dt,.pq-meta dd{margin:0;overflow-wrap:anywhere}.pq-meta dd{color:var(--dsw-alias-label-primary)}
 .pq-button{font:inherit;font-size:12px;line-height:20px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);border-radius:8px;padding:5px 11px;cursor:pointer;flex-shrink:0}.pq-button:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}.pq-button:disabled{opacity:.55;cursor:default}.pq-button:focus-visible,.pq-link:focus-visible,.pq-trigger:focus-visible,.pq-meta summary:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:3px}.pq-note{font-size:12px;color:var(--dsw-alias-label-secondary);margin-top:20px;line-height:1.7}.pq-empty{padding:24px 0;color:var(--dsw-alias-label-secondary)}
 .pq-dock{display:flex;min-width:0;max-width:100%;padding:1px 4px;height:30px;box-sizing:border-box;align-items:center}.pq-trigger{display:inline-flex;align-items:center;gap:8px;min-width:0;max-width:100%;height:28px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;padding:3px 9px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:20px;cursor:pointer;text-align:left}.pq-trigger:hover,.pq-trigger[aria-expanded=true]{background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l2)}.pq-trigger-name{max-width:125px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:0 1 auto}.pq-trigger-value{font-weight:500;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-primary);min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:1 1 auto}.pq-summary-item[data-tone=success]{color:var(--dsw-alias-state-success-primary)}.pq-summary-item[data-tone=warn]{color:var(--dsw-alias-state-warn-primary)}.pq-summary-item[data-tone=error]{color:var(--dsw-alias-state-error-primary)}.pq-summary-separator{color:var(--dsw-alias-label-secondary)}.pq-chevron{width:12px;height:12px;flex:none;transition:transform .12s}.pq-trigger[aria-expanded=true] .pq-chevron{transform:rotate(180deg)}
 .pq-popup{position:fixed;display:flex;flex-direction:column;pointer-events:auto;z-index:1;overflow:hidden;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-overlay);box-shadow:0 10px 32px color-mix(in srgb,var(--dsw-alias-label-primary) 12%,transparent)}.pq-popup-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--dsw-alias-border-l1);flex:none}.pq-popup-actions{display:flex;align-items:center;gap:6px}.pq-close{font-size:20px;line-height:20px;width:30px;height:30px;padding:2px;border-color:transparent;background:transparent}.pq-popup-scroll{overflow:auto;overscroll-behavior:contain;min-height:0}.pq-popup .pq-row{border:none;border-radius:0;background:transparent;margin:0;padding:0 16px 16px}.pq-popup .pq-metrics{grid-template-columns:1fr;margin-top:12px}.pq-popup .pq-amount{font-size:27px}.pq-popup .pq-tags{margin-top:14px}.pq-popup .pq-name{font-size:14px}.pq-popup .pq-meta{margin-top:12px}
-.pq-tabs{display:flex;gap:8px;border-bottom:1px solid var(--dsw-alias-border-l1);margin-bottom:20px}.pq-tab{font:inherit;font-size:13px;padding:8px 12px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}.pq-tab[aria-selected=true]{border-bottom-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary);font-weight:600}.pq-tab:focus-visible,.pq-tab-panel:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:3px}.pq-provider-settings{max-width:980px}.pq-provider-cell-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:12px;margin-top:16px}.pq-provider-cell{box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:16px;width:100%;min-width:0;min-height:76px;padding:14px 16px;text-align:left;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;cursor:pointer}.pq-provider-cell:hover{border-color:var(--dsw-alias-border-l2)}.pq-provider-cell:focus-visible,.pq-provider-back:focus-visible,.pq-provider-settings h3:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:3px}.pq-provider-icon{display:grid;place-items:center;flex:0 0 32px;width:32px;height:32px;color:var(--dsw-alias-label-primary)}.pq-provider-icon svg{display:block;width:24px;height:24px;overflow:visible}.pq-provider-icon-fallback{border-radius:50%;background:var(--dsw-alias-bg-layer-1);font-size:14px;font-weight:700}.pq-provider-cell-main{display:flex;flex:1;flex-direction:column;gap:5px;min-width:0}.pq-provider-cell-title{overflow-wrap:anywhere}.pq-provider-cell-hosts{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}.pq-provider-cell-host{display:inline-block;max-width:100%;padding:1px 5px;border-radius:4px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font-size:11px;line-height:1.5;overflow-wrap:anywhere}.pq-provider-cell-chevron{flex:none;color:var(--dsw-alias-label-secondary);font-size:20px}.pq-provider-back{margin-bottom:12px}.pq-page h3.pq-provider-detail-title{margin:4px 0 6px;font-size:16px}.pq-provider-routes-title{margin:22px 0 10px;font-size:14px}.pq-provider-route{margin:0 0 12px;padding:14px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}.pq-provider-route-heading{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px 14px;min-width:0}.pq-provider-route-heading strong,.pq-provider-route-heading code{overflow-wrap:anywhere}.pq-provider-route-heading code{font-size:11px;color:var(--dsw-alias-label-secondary)}.pq-provider-route>.pq-row{margin:12px 0 0;padding:12px;border:1px solid var(--dsw-alias-border-l1)}.pq-admin-panel{box-sizing:border-box;max-width:660px;padding:16px 18px;margin:0 0 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}.pq-admin-route{display:inline-flex;margin:6px 6px 4px 0}.pq-admin-key-help{margin:8px 0 12px}.pq-admin-key-help .pq-link{text-decoration:underline}.pq-admin-key-status{display:flex;align-items:center;gap:8px;margin:12px 0 0}.pq-admin-key-configured{color:var(--dsw-alias-state-success-primary)}.pq-admin-form{margin-top:14px}.pq-admin-panel .pq-settings-input{max-width:440px}.pq-threshold-panel{box-sizing:border-box;margin:0 0 24px;padding:16px 18px;border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1)}.pq-threshold-panel .pq-top{margin-bottom:0}.pq-threshold-panel h3{margin:0 0 6px;font-size:14px;font-weight:600}.pq-settings-form{max-width:520px;margin-top:12px}.pq-settings-label{display:block;font-size:13px;font-weight:500;margin:16px 0 6px}.pq-settings-input{box-sizing:border-box;width:100%;max-width:220px;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit}.pq-settings-input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:3px}.pq-settings-input:disabled{opacity:.55}.pq-settings-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
+.pq-tabs{position:sticky;inset-block-start:0;z-index:4;box-sizing:border-box;height:var(--pq-tab-height);display:flex;gap:8px;overflow-x:auto;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);margin-bottom:12px}.pq-tab{flex:0 0 auto;white-space:nowrap}.pq-sectionbar{position:sticky;inset-block-start:var(--pq-tab-height);z-index:3;background:var(--dsw-alias-bg-layer-2);display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--dsw-alias-border-l1)}.pq-sectionbar .pq-provider-back{margin:0}.pq-sectionbar .pq-manager-heading{flex:1;min-width:min(100%,150px);margin:0}.pq-sectionbar .pq-provider-detail-title{margin:0}.pq-page :is(input,select,textarea,button,[tabindex],.pq-manager-save-error){scroll-margin-block-start:calc(var(--pq-tab-height) + 64px);scroll-margin-block-end:58px}.pq-manager-inline-editor .pq-manager-footer{position:sticky;inset-block-end:0;z-index:2;background:var(--dsw-alias-bg-layer-2);padding:10px 0;border-top:1px solid var(--dsw-alias-border-l1)}.pq-route-credential{margin-top:12px;border-top:1px solid var(--dsw-alias-border-l1);padding-top:8px}.pq-route-credential summary{cursor:pointer;font-weight:600}.pq-leave-dialog{max-inline-size:min(420px,calc(100vw - 32px))}.pq-leave-dialog .pq-model-dialog-content{padding:16px}.pq-leave-dialog .pq-manager-actions{justify-content:flex-end}@media(max-height:420px){.pq-manager-inline-editor .pq-manager-footer{position:static}.pq-page :is(input,select,textarea,button,[tabindex]){scroll-margin-block-end:8px}}.pq-tab{font:inherit;font-size:13px;padding:8px 12px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}.pq-tab[aria-selected=true]{border-bottom-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary);font-weight:600}.pq-tab:focus-visible,.pq-tab-panel:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:3px}.pq-provider-settings{max-width:980px}.pq-provider-cell-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:12px;margin-top:16px}.pq-provider-cell{box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:16px;width:100%;min-width:0;min-height:76px;padding:14px 16px;text-align:left;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;cursor:pointer}.pq-provider-cell:hover{border-color:var(--dsw-alias-border-l2)}.pq-provider-cell:focus-visible,.pq-provider-back:focus-visible,.pq-provider-settings h3:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:3px}.pq-provider-icon{display:grid;place-items:center;flex:0 0 32px;width:32px;height:32px;color:var(--dsw-alias-label-primary)}.pq-provider-icon svg{display:block;width:24px;height:24px;overflow:visible}.pq-provider-icon-fallback{border-radius:50%;background:var(--dsw-alias-bg-layer-1);font-size:14px;font-weight:700}.pq-provider-cell-main{display:flex;flex:1;flex-direction:column;gap:5px;min-width:0}.pq-provider-cell-title{overflow-wrap:anywhere}.pq-provider-cell-hosts{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}.pq-provider-cell-host{display:inline-block;max-width:100%;padding:1px 5px;border-radius:4px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font-size:11px;line-height:1.5;overflow-wrap:anywhere}.pq-provider-cell-chevron{flex:none;color:var(--dsw-alias-label-secondary);font-size:20px}.pq-provider-back{margin-bottom:12px}.pq-page h3.pq-provider-detail-title{margin:4px 0 6px;font-size:16px}.pq-provider-routes-title{margin:22px 0 10px;font-size:14px}.pq-provider-route{margin:0 0 12px;padding:14px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}.pq-provider-route-heading{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px 14px;min-width:0}.pq-provider-route-heading strong,.pq-provider-route-heading code{overflow-wrap:anywhere}.pq-provider-route-heading code{font-size:11px;color:var(--dsw-alias-label-secondary)}.pq-provider-route>.pq-row{margin:12px 0 0;padding:12px;border:1px solid var(--dsw-alias-border-l1)}.pq-admin-panel{box-sizing:border-box;max-width:660px;padding:16px 18px;margin:0 0 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}.pq-admin-route{display:inline-flex;margin:6px 6px 4px 0}.pq-admin-key-help{margin:8px 0 12px}.pq-admin-key-help .pq-link{text-decoration:underline}.pq-admin-key-status{display:flex;align-items:center;gap:8px;margin:12px 0 0}.pq-admin-key-configured{color:var(--dsw-alias-state-success-primary)}.pq-admin-form{margin-top:14px}.pq-admin-panel .pq-settings-input{max-width:440px}.pq-threshold-panel{box-sizing:border-box;margin:0 0 24px;padding:16px 18px;border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1)}.pq-threshold-panel .pq-top{margin-bottom:0}.pq-threshold-panel h3{margin:0 0 6px;font-size:14px;font-weight:600}.pq-settings-form{max-width:520px;margin-top:12px}.pq-settings-label{display:block;font-size:13px;font-weight:500;margin:16px 0 6px}.pq-settings-input{box-sizing:border-box;width:100%;max-width:220px;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit}.pq-settings-input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:3px}.pq-settings-input:disabled{opacity:.55}.pq-settings-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
 .pq-provider-route .pq-row{border:0;border-radius:0;background:transparent;padding:0;margin:0}@media(max-width:520px){.pq-page{padding:16px}.pq-metrics{grid-template-columns:1fr}.pq-row{padding:14px}.pq-trigger-name{max-width:100px}.pq-trigger{gap:6px}.pq-metric{padding:12px 14px}}.pq-company-search{display:grid;gap:8px;margin:16px 0}.pq-company-search label{font-size:13px;font-weight:600}.pq-company-search-row{display:flex;align-items:center;gap:8px}.pq-company-search input{box-sizing:border-box;flex:1;min-width:0;width:100%;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);padding:9px 12px;font:inherit;font-size:13px}.pq-company-search input::placeholder{color:var(--dsw-alias-label-secondary)}.pq-company-search input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}.pq-company-search-status{margin:0;color:var(--dsw-alias-label-secondary);font-size:12px}.pq-manager{max-width:980px;padding:0}.pq-manager-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px}.pq-manager-heading-actions,.pq-manager-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.pq-manager-heading-title{font-size:14px;font-weight:600}.pq-manager-error-stage{display:block;margin-top:4px}.pq-manager h3{margin:8px 0 6px}.pq-manager-card{min-width:0;padding:14px;margin-top:12px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}.pq-manager-provider-list{display:grid;gap:12px;margin-top:16px}.pq-manager-provider-entry{margin:0}.pq-manager-provider-entry-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.pq-manager-provider-identity{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}.pq-manager-provider-identity strong{overflow-wrap:anywhere}.pq-manager-provider-identity code,.pq-manager-readonly-route code{overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary);font-size:11px}.pq-manager-state{flex:none;padding:2px 7px;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;color:var(--dsw-alias-label-secondary);font-size:11px}.pq-manager-state[data-tone=success]{color:var(--dsw-alias-state-success-primary)}.pq-manager-state[data-tone=warn]{color:var(--dsw-alias-state-warn-primary)}.pq-manager-meta,.pq-manager-note{margin:8px 0 0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.6;overflow-wrap:anywhere}.pq-manager-diagnostics{margin-top:10px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px}.pq-manager-diagnostics summary{cursor:pointer;font-size:12px;font-weight:600}.pq-manager-diagnostics summary:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:3px}.pq-manager-diagnostic-list{display:grid;grid-template-columns:minmax(120px,1fr) 1fr;gap:6px 12px;margin:10px 0 0;font-size:12px;line-height:1.5}.pq-manager-diagnostic-list>div{display:contents}.pq-manager-diagnostic-list dt{color:var(--dsw-alias-label-secondary)}.pq-manager-diagnostic-list dd{margin:0;overflow-wrap:anywhere;color:var(--dsw-alias-label-primary)}@media(max-width:520px){.pq-manager-diagnostic-list{grid-template-columns:minmax(0,1fr)}.pq-manager-diagnostic-list dd{margin:0 0 6px}}.pq-manager-alert,.pq-manager-error{padding:9px 11px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;font-size:12px;line-height:1.6;overflow-wrap:anywhere}.pq-manager-alert{color:var(--dsw-alias-state-warn-primary)}.pq-manager-save-error{margin-top:16px;padding:10px 12px;border:1px solid var(--dsw-alias-state-error-primary);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-state-error-primary);font-size:12px;line-height:1.6;overflow-wrap:anywhere}.pq-manager-save-error p{margin:0}.pq-manager-save-error:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}.pq-manager-save-detail{margin:8px 0 0;font-size:12px;line-height:1.6;overflow-wrap:anywhere}.pq-manager-save-detail summary{cursor:pointer}.pq-manager-error{color:var(--dsw-alias-state-error-primary)}.pq-manager-danger{color:var(--dsw-alias-state-error-primary)}.pq-manager-primary{color:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-border-l2)}.pq-manager-add-row{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;margin-top:12px}.pq-manager-field{display:flex;flex:1 1 220px;flex-direction:column;gap:5px;min-width:0;margin:12px 0;color:var(--dsw-alias-label-primary);font-size:12px}.pq-manager-field>span{font-weight:500}.pq-manager-field input,.pq-manager-field select{box-sizing:border-box;width:100%;min-height:36px;padding:7px 9px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px}.pq-manager-field input:focus-visible,.pq-manager-field select:focus-visible,.pq-manager-check input:focus-visible,.pq-manager-candidate input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}.pq-manager-field input[aria-invalid=true]{border-color:var(--dsw-alias-state-error-primary)}.pq-manager-readonly-route{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:14px 0;padding:10px;border-radius:8px;background:var(--dsw-alias-bg-layer-2)}.pq-manager-model-section{margin-top:20px;padding-top:14px;border-top:1px solid var(--dsw-alias-border-l1)}.pq-manager-model-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.pq-manager-model-heading h4{margin:0;font-size:14px}.pq-manager-check{display:inline-flex;align-items:center;gap:7px;margin:10px 14px 2px 0;color:var(--dsw-alias-label-secondary);font-size:12px}.pq-manager-check input,.pq-manager-candidate input{accent-color:var(--dsw-alias-brand-primary)}.pq-manager-model-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:10px;margin-top:12px}.pq-manager-model{min-width:0;margin:0;padding:12px;border:1px solid var(--dsw-alias-border-l1);border-radius:9px}.pq-manager-model legend,.pq-manager-modalities legend{padding:0 4px;color:var(--dsw-alias-label-secondary);font-size:11px}.pq-manager-model .pq-manager-field{margin:8px 0}.pq-manager-model-numbers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.pq-manager-modalities{display:flex;flex-wrap:wrap;gap:3px 8px;min-width:0;margin:10px 0;padding:6px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px}.pq-manager-remove-model{display:block;margin-left:auto}.pq-manager-discovery{margin:12px 0;padding:12px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-2)}.pq-manager-discovery>strong{font-size:12px}.pq-manager-candidate-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:6px;margin:10px 0}.pq-manager-candidate{display:flex;align-items:flex-start;gap:8px;min-width:0;padding:8px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;font-size:12px;overflow-wrap:anywhere}.pq-manager-candidate>span{display:flex;flex-direction:column;gap:3px;min-width:0}.pq-manager-candidate small{color:var(--dsw-alias-label-secondary)}.pq-manager-footer{justify-content:flex-end;margin-top:16px;padding-top:12px;border-top:1px solid var(--dsw-alias-border-l1)}@media(max-width:520px){.pq-manager{padding:12px}.pq-manager-model-numbers{grid-template-columns:1fr}.pq-provider-settings-toolbar{align-items:stretch}.pq-provider-manage-button{align-self:flex-start}}@media(prefers-reduced-motion:reduce){.pq-chevron{transition:none}}
 .pq-manager-form-section{padding:12px 0;border-top:1px solid var(--dsw-alias-border-l1)}.pq-manager-form-section h4{font-size:12px;font-weight:500;margin:0 0 8px;color:var(--dsw-alias-label-secondary)}.pq-manager-connection{padding:12px 0;border-top:1px solid var(--dsw-alias-border-l1)}.pq-manager-connection>summary{font-size:12px;font-weight:500;cursor:pointer;color:var(--dsw-alias-label-secondary)}.pq-manager-connection>summary:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:3px}.pq-manager-connection-fields{display:grid;gap:8px;padding-top:12px}.pq-manager-model-section{border-top:1px solid var(--dsw-alias-border-l1);padding-top:12px}.pq-manager-model-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}.pq-manager-filter{flex:1;min-width:120px}.pq-manager-model-row input,.pq-manager-filter input{box-sizing:border-box;width:100%;min-width:0;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;padding:5px 8px;font:inherit;font-size:12px;line-height:20px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}.pq-manager-model-row input:focus-visible,.pq-manager-filter input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}.pq-manager-model-row input[aria-invalid=true]{border-color:var(--dsw-alias-state-error-primary)}.pq-manager-editor .pq-manager-model{container:pq-model-row / inline-size;min-inline-size:0;padding:8px;margin:0;border:1px solid var(--dsw-alias-border-l1);border-radius:8px}.pq-manager-model-row{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) auto auto;align-items:center;gap:6px}.pq-manager-model-id,.pq-manager-model-name{display:flex;flex-direction:column;gap:4px;min-width:0}.pq-manager-model-name-label{display:none}.pq-manager-model-row .pq-button{padding:4px 7px;line-height:20px}.pq-manager-model-row .pq-manager-remove-model{margin:0;justify-self:auto}.pq-manager-editor .pq-manager-model-advanced{min-width:0;border:0;margin:0;padding:12px 2px 2px}.pq-manager-model-advanced[hidden]{display:none}.pq-manager-model-error{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.pq-manager-model-error .pq-manager-error{flex:1;min-width:0}.pq-manager-model-row input:disabled{opacity:.65}.pq-manager-model-section>.pq-manager-note{margin:8px 0}.pq-manager-model-count{font-weight:400;color:var(--dsw-alias-label-secondary);font-size:12px}.pq-manager-editor .pq-manager-footer{border-top:1px solid var(--dsw-alias-border-l1);padding-top:14px;justify-content:flex-end}
 @container pq-model-row (max-width:440px){.pq-manager-model-row{grid-template-columns:minmax(0,1fr) auto auto}.pq-manager-model-id{grid-column:1;grid-row:1}.pq-manager-model-name{display:none;grid-column:1/-1;grid-row:2}.pq-manager-model-row[data-expanded=true] .pq-manager-model-name{display:flex}.pq-manager-model-name-label{display:block;font-size:12px;color:var(--dsw-alias-label-secondary)}.pq-manager-model-toggle{grid-column:2;grid-row:1}.pq-manager-model-row .pq-manager-remove-model{grid-column:3;grid-row:1}}
@@ -1131,7 +1232,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               const fetchSettings = async payload => {
                 const response = await fetch(new URL('api/provider-quota-settings', document.baseURI), {
                   method: payload ? 'POST' : 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
-                  headers: payload ? { 'Content-Type': 'application/json', 'X-Quota-Settings-CSRF': csrfRef.current } : { Accept: 'application/json' },
+                  headers: payload ? { 'Content-Type': 'application/json', 'X-Quota-Settings-CSRF': current?.csrf } : { Accept: 'application/json' },
                   ...(payload ? { body: JSON.stringify(payload) } : {}),
                 });
                 const data = await response.json();
@@ -1197,14 +1298,26 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             notice ? h('p', { className: `pq-status ${notice === 'saved' ? 'pq-success' : 'pq-error'}`, role: notice === 'saved' ? 'status' : 'alert' }, t(noticeText)) : null,
             h('p', { className: 'pq-note' }, t('defaultsNote')));
         }
-        function OpenAIExtraSettings({ routes }) {
+        function useCredentialDraftGuard(drafts, id, dirty, busy, discard) {
+          React.useLayoutEffect(() => {
+            if (!drafts) return;
+            const status = { dirty, busy, discard };
+            drafts.current.set(id, status);
+            return () => { if (drafts.current.get(id) === status) drafts.current.delete(id); };
+          }, [drafts, id, dirty, busy, discard]);
+        }
+        function OpenAIExtraSettings({ routes, active, drafts }) {
           React.useSyncExternalStore(callback => ctx.locale.subscribe(callback), () => ctx.locale.getSnapshot());
           const [data, setData] = React.useState(null);
           const [keyDraft, setKeyDraft] = React.useState('');
           const [busy, setBusy] = React.useState(true);
+          const [posting, setPosting] = React.useState(false);
+          const fieldId = React.useId();
+          useCredentialDraftGuard(drafts, 'admin', keyDraft.length > 0, posting, () => setKeyDraft(''));
           const [notice, setNotice] = React.useState(null);
           const controllerRef = React.useRef(null), csrfRef = React.useRef(null), saveRef = React.useRef(null);
           React.useEffect(() => {
+            if (!active) return;
             let live = true, pending = false;
             const fail = code => { throw new Error(code); };
             const errors = ['invalid-admin-key', 'admin-credential-error', 'forbidden', 'save-failed'];
@@ -1214,7 +1327,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               pending = true;
               const controller = new AbortController(); controllerRef.current = controller;
               const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]);
-              setBusy(true); setNotice(null);
+              setBusy(true); setPosting(Boolean(payload)); setNotice(null);
               try {
                 const response = await fetch(new URL('api/provider-quota-settings', document.baseURI), {
                   method: payload ? 'POST' : 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
@@ -1227,17 +1340,17 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                 if (!live || signal.aborted) return;
                 if (payload && (body.saved !== true || body.savedItem !== 'adminKey' || !body.adminKey.configured || body.adminKey.source !== 'credential-store')) fail('save-failed');
                 csrfRef.current = body.csrf;
-                setData(body); setKeyDraft(''); setNotice(payload ? 'adminSaved' : null);
+                setData(body); if (payload) setKeyDraft(''); setNotice(payload ? 'adminSaved' : null);
               } catch (error) {
                 if (live && !controller.signal.aborted) setNotice(errors.includes(error.message) ? error.message : payload ? 'adminSaveFailed' : 'adminFileError');
-              } finally { pending = false; if (live) setBusy(false); }
+              } finally { pending = false; if (live) { setBusy(false); setPosting(false); } }
             };
             saveRef.current = secret => read({ action: 'saveAdminKey', adminKey: secret });
             read();
             const refresh = () => { if (document.visibilityState === 'visible') read(); };
             document.addEventListener('visibilitychange', refresh);
             return () => { live = false; controllerRef.current?.abort(); csrfRef.current = null; saveRef.current = null; document.removeEventListener('visibilitychange', refresh); };
-          }, []);
+          }, [active]);
           const hasKeyInput = keyDraft.trim().length > 0;
           const adminKeyConfigured = data?.adminKey?.configured === true;
           const sourceKey = ['credential-store', 'credential-ref'].includes(data?.adminKey?.source) ? 'adminSourceCredential' : 'adminMissing';
@@ -1245,7 +1358,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             h('h3', null, t('adminTitle')),
             h('p', { className: 'pq-muted' }, t('adminIntro')),
             h('p', { className: 'pq-muted pq-admin-key-help' }, t('adminHowToGetKey'), ' ', h('a', { className: 'pq-link', href: 'https://platform.openai.com/settings/organization/admin-keys', target: '_blank', rel: 'noopener noreferrer' }, t('adminGetKeyLink'))),
-            h('div', { className: 'pq-tags', 'aria-label': t('route') }, routes.map(row => h('span', { key: row.id, className: 'pq-pill pq-admin-route' }, providerName(row), ' · ', row.id))),
+            h('div', { className: 'pq-tags', 'aria-label': t('route') }, ...routes.map(row => h('span', { key: row.id, className: 'pq-pill pq-admin-route' }, providerName(row), ' · ', row.id))),
             data || busy ? h('p', { className: `pq-note pq-admin-key-status${adminKeyConfigured ? ' pq-admin-key-configured' : ''}`, role: 'status' }, h('span', { className: 'pq-dot', ...(adminKeyConfigured ? { 'data-tone': 'success' } : {}), 'aria-hidden': true }), t(!data ? 'adminChecking' : adminKeyConfigured ? 'adminConfigured' : 'adminMissing')) : null,
             data?.adminKey?.error ? h('p', { className: 'pq-status pq-error', role: 'alert' }, t(data.adminKey.error)) : null,
             data?.adminKey?.source ? h('p', { className: 'pq-muted' }, t(sourceKey)) : null,
@@ -1257,8 +1370,8 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               // The secret lives only in this handler, one POST body and Host setter.
               saveRef.current?.(secret);
             } },
-              h('label', { className: 'pq-settings-label', htmlFor: 'pq-openai-admin-key' }, t('adminKeyLabel')),
-              h('input', { id: 'pq-openai-admin-key', className: 'pq-settings-input', type: 'password', value: keyDraft, onChange: event => setKeyDraft(event.target.value), autoComplete: 'new-password', autoCapitalize: 'none', spellCheck: false, maxLength: 8192, placeholder: t('adminKeyPlaceholder'), disabled: busy }),
+              h('label', { className: 'pq-settings-label', htmlFor: fieldId }, t('adminKeyLabel')),
+              h('input', { id: fieldId, className: 'pq-settings-input', type: 'password', value: keyDraft, onChange: event => setKeyDraft(event.target.value), autoComplete: 'new-password', autoCapitalize: 'none', spellCheck: false, maxLength: 8192, placeholder: t('adminKeyPlaceholder'), disabled: busy }),
               h('div', { className: 'pq-settings-actions' }, h('button', { type: 'submit', className: 'pq-button', disabled: busy || !hasKeyInput }, t(busy ? 'loading' : 'adminSave')))),
             notice ? h('p', { className: `pq-status ${notice === 'adminSaved' ? 'pq-success' : 'pq-error'}`, role: notice === 'adminSaved' ? 'status' : 'alert' }, t(notice)) : null,
             h('p', { className: 'pq-note' }, t('adminUseOfficial')));
@@ -1326,12 +1439,14 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const pending = attempt.pending;
           return pending == null || (attempt.mode === 'browser' && typeof pending === 'object' && !Array.isArray(pending) && Object.keys(pending).every(key => ['id', 'kind'].includes(key)) && pending.kind === 'callback' && id(pending.id));
         }
-        function CodexAuthorizationPanel() {
+        function CodexAuthorizationPanel({ active, drafts }) {
           React.useSyncExternalStore(callback => ctx.locale.subscribe(callback), () => ctx.locale.getSnapshot());
           const [state, setState] = React.useState({ data: null, busy: false, posting: false, error: null });
           const [callback, setCallback] = React.useState('');
           const serviceRef = React.useRef(null);
+          useCredentialDraftGuard(drafts, 'codex', callback.length > 0, state.posting, () => setCallback(''));
           React.useEffect(() => {
+            if (!active) return;
             let live = true, pending = false, timer, controller, current = null;
             const update = value => { if (live) setState(previous => ({ ...previous, ...value })); };
             const clearTimer = () => { window.clearTimeout(timer); timer = undefined; };
@@ -1386,7 +1501,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               document.removeEventListener('visibilitychange', visible);
               if (serviceRef.current?.request === request) serviceRef.current = null;
             };
-          }, []);
+          }, [active]);
           const data = state.data;
           const authorizationComplete = data?.credentialConfigured === true && data.credentialKind === 'grant';
           const credentialMessage = authorizationComplete ? 'saved' : data?.credentialConfigured ? 'existingKey' : 'noCredential';
@@ -1839,6 +1954,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               }
             },
             discoverModels: (namespace, request, signal) => requestProviderModelDiscovery(document.baseURI, fetch, namespace, request, signal),
+            readReasoningModels: (provider, signal) => requestProviderReasoningModels(document.baseURI, fetch, provider, AbortSignal.any([signal, AbortSignal.timeout(5000)])),
             readRetainedModels: (provider, signal) => readRetainedProviderModels(document.baseURI, fetch, provider, AbortSignal.any([signal, AbortSignal.timeout(5000)])),
             prepareModels: (provider, ids) => requestProviderCatalogPreparation(document.baseURI, fetch, provider, ids, AbortSignal.timeout(10000)),
             verifyPickerModels: (provider, ids) => requestProviderCatalogPreparation(document.baseURI, fetch, provider, ids, AbortSignal.timeout(6500), true),
@@ -1854,7 +1970,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
         function useProviderManager(manager) {
           return React.useSyncExternalStore(manager.subscribe, manager.getSnapshot, manager.getSnapshot);
         }
-        function ProviderManager({ manager }) {
+        function ProviderManager({ manager, active = true, navigationRef }) {
           React.useSyncExternalStore(callback => ctx.locale.subscribe(callback), () => ctx.locale.getSnapshot());
           const state = useProviderManager(manager);
           const headingRef = React.useRef(null);
@@ -1876,6 +1992,10 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const [addProvider, setAddProvider] = React.useState('');
           const [selectedCompanyKey, setSelectedCompanyKey] = React.useState(null);
           const [companyQuery, setCompanyQuery] = React.useState('');
+          const editorDraftRef = React.useRef(null);
+          const authDrafts = React.useRef(new Map());
+          const [leaveRequest, setLeaveRequest] = React.useState(null);
+          const leaveTitleId = React.useId();
           const companySearchRef = React.useRef(null);
           const companySearchId = React.useId();
           const companySearchStatusId = React.useId();
@@ -1890,7 +2010,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             const preferred = key ? launcherNodesRef.current.get(key) : null;
             const fallback = launcherNodesRef.current.get('add');
             const targetNode = preferred?.isConnected ? preferred : fallback?.isConnected ? fallback : headingRef.current;
-            targetNode?.focus({ preventScroll: true });
+            targetNode?.focus();
           };
           React.useEffect(() => { void manager.load(); }, [manager]);
           React.useEffect(() => {
@@ -2002,34 +2122,68 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const customApiNode = customNamespace ? ctx.settingsSchema.nodeAtPath(customSchemaRoot, ['providers', '\u0000pq-probe', 'api']) : undefined;
           const customAvailable = Boolean(state.writable && customNamespace && customNode !== undefined && customModelNode !== undefined && customBaseNode !== undefined && customApiNode !== undefined && customProtocols.length);
           const unsupported = state.entries.filter(row => !row.supported);
-          const openRow = (row, mode, focusKey = `provider:${row.entry.provider}`) => { if (!row.supported || target) return; editingCompanyRef.current = selectedCompany; returnFocusKeyRef.current = focusKey; setNotice(null); setConfirmId(null); setTarget(row); setFormMode(mode); };
-          const openCompany = group => {
+          const clearEditor = (restoreFocus = true) => {
+            if (!restoreFocus) { editorWasOpenRef.current = false; returnFocusKeyRef.current = null; }
+            editingCompanyRef.current = null;
+            editorDraftRef.current = null;
+            setTarget(null);
+          };
+          const requestNavigation = (next, { leavingCompany = false, credentialId, restoreFocus = false, source } = {}) => {
+            if (leaveRequest) return;
+            const credentialDrafts = leavingCompany ? [...authDrafts.current.values()] : credentialId ? [authDrafts.current.get(credentialId)].filter(Boolean) : [];
+            const decision = providerLeaveDecision([editorDraftRef.current, { busy: Boolean(removingId) }, ...credentialDrafts]);
+            if (decision === 'blocked') { setNotice('providerLeaveBusy'); return; }
+            const commit = () => {
+              for (const draft of credentialDrafts) draft.discard?.();
+              setNotice(null);
+              clearEditor(restoreFocus);
+              next?.();
+            };
+            if (decision === 'leave') commit();
+            else setLeaveRequest({ commit, source: source ?? document.activeElement });
+          };
+          React.useLayoutEffect(() => {
+            if (!navigationRef || !active) return;
+            const leaveTab = (next, source) => requestNavigation(next, { leavingCompany: true, source });
+            navigationRef.current = leaveTab;
+            return () => { if (navigationRef.current === leaveTab) navigationRef.current = null; };
+          });
+          const openRow = (row, mode, focusKey = `provider:${row.entry.provider}`) => {
+            if (!row.supported || target === row) return;
+            requestNavigation(() => {
+              editingCompanyRef.current = selectedCompany;
+              returnFocusKeyRef.current = focusKey;
+              setConfirmId(null); setAddOpen(false); setTarget(row); setFormMode(mode);
+            });
+          };
+          const openCompany = group => requestNavigation(() => {
             setSelectedCompanyKey(group.key);
             setAddOpen(false);
             setAddProvider('');
             setNotice(null);
             setRemoveError(null);
             setConfirmId(null);
-          };
-          const backToCompanies = () => {
+          }, { leavingCompany: true });
+          const backToCompanies = () => requestNavigation(() => {
             setSelectedCompanyKey(null);
             setAddOpen(false);
             setAddProvider('');
             setConfirmId(null);
             setRemoveError(null);
-          };
+          }, { leavingCompany: true });
           const openCustom = (focusKey = 'add-custom') => {
-            if (!customAvailable) return;
-            returnFocusKeyRef.current = focusKey;
-            setNotice(null);
-            setConfirmId(null);
-            setTarget({
-              entry: { provider: '', displayName: '', settingsNs: 'llm-pi-ai', settingsPath: ['providers'], active: false, declared: true },
-              namespace: customNamespace, path: ['providers'], profile: {}, configured: false, removable: false,
-              supported: true, protocolChoices: customProtocols, customNew: true,
+            if (!customAvailable || formMode === 'custom' && target) return;
+            requestNavigation(() => {
+              returnFocusKeyRef.current = focusKey;
+              setConfirmId(null);
+              setTarget({
+                entry: { provider: '', displayName: '', settingsNs: 'llm-pi-ai', settingsPath: ['providers'], active: false, declared: true },
+                namespace: customNamespace, path: ['providers'], profile: {}, configured: false, removable: false,
+                supported: true, protocolChoices: customProtocols, customNew: true,
+              });
+              setFormMode('custom');
+              setAddOpen(false);
             });
-            setFormMode('custom');
-            setAddOpen(false);
           };
           const confirmRemoval = async row => {
             if (!row.namespace || !state.writable || removingId) return;
@@ -2053,9 +2207,9 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           };
           const renderEditor = () => h(ProviderManagerEditor, {
             key: `${target.entry.settingsNs}:${target.entry.provider}:${formMode}`,
-            manager, target, mode: formMode,
-            onBack: () => { editingCompanyRef.current = null; setTarget(null); setNotice(null); },
-            onSaved: async (notice = 'providerManagerSaved') => { await manager.load(); editingCompanyRef.current = null; setTarget(null); setNotice(notice); },
+            manager, target, mode: formMode, draftRef: editorDraftRef,
+            onBack: next => requestNavigation(next, { restoreFocus: true }),
+            onSaved: async (notice = 'providerManagerSaved') => { await manager.load(); clearEditor(); setNotice(notice); },
           });
           const renderProviderEntry = row => {
             const pendingRemoval = confirmId === row.entry.provider;
@@ -2063,14 +2217,15 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             const profileName = typeof row.profile?.displayName === 'string' && row.profile.displayName.trim() ? row.profile.displayName : row.entry.displayName || row.entry.provider;
             const editorId = `pq-provider-editor-${encodeURIComponent(row.entry.settingsNs)}-${encodeURIComponent(row.entry.provider)}`;
             const catalogGroupingHost = modelProviderCatalogGroupingHost(row);
+            const credentialsPanel = modelRouteCredentialPanel(row);
             return h('article', { key: `${row.entry.settingsNs}:${row.entry.provider}`, className: 'pq-manager-card pq-manager-provider-entry', 'data-editing': isEditing || undefined },
               h('div', { className: 'pq-manager-provider-entry-head' },
                 h('div', { className: 'pq-manager-provider-identity' },
                   h('div', { className: 'pq-manager-route-title' }, h('strong', null, profileName), h('span', { className: 'pq-dot', 'data-tone': row.entry.active ? 'success' : 'warn', role: 'img', 'aria-label': t(row.entry.active ? 'providerManagerActive' : 'providerManagerInactive'), title: t(row.entry.active ? 'providerManagerActive' : 'providerManagerInactive') })),
                   profileName !== row.entry.provider ? h('code', null, row.entry.provider) : null),
                 row.supported ? h('div', { className: 'pq-manager-actions pq-manager-route-actions' },
-                  h('button', { ref: launcherRefFor(`provider:${row.entry.provider}`), type: 'button', className: 'pq-button', disabled: !state.writable || Boolean(target) || Boolean(removingId), 'aria-expanded': isEditing, 'aria-controls': editorId, onClick: () => openRow(row, row.configured ? 'edit' : 'create') }, t(row.configured ? 'providerManagerEdit' : 'providerManagerAdd')),
-                  row.removable ? h('button', { ref: launcherRefFor(`remove:${row.entry.provider}`), type: 'button', className: 'pq-button pq-manager-danger pq-manager-route-remove', disabled: !state.writable || Boolean(target) || Boolean(removingId), onClick: () => { setRemoveError(null); setConfirmId(row.entry.provider); } }, t('providerManagerRemove')) : null) : null),
+                  h('button', { ref: launcherRefFor(`provider:${row.entry.provider}`), type: 'button', className: 'pq-button', disabled: !state.writable || isEditing || Boolean(removingId), 'aria-expanded': isEditing, 'aria-controls': editorId, onClick: () => openRow(row, row.configured ? 'edit' : 'create') }, t(row.configured ? 'providerManagerEdit' : 'providerManagerAdd')),
+                  row.removable ? h('button', { ref: launcherRefFor(`remove:${row.entry.provider}`), type: 'button', className: 'pq-button pq-manager-danger pq-manager-route-remove', disabled: !state.writable || Boolean(removingId), onClick: () => requestNavigation(() => { setRemoveError(null); setConfirmId(row.entry.provider); }) }, t('providerManagerRemove')) : null) : null),
               catalogGroupingHost ? h('p', { className: 'pq-manager-meta' }, `${catalogGroupingHost} · ${t('providerManagerCatalogGroupingSource')}`) : null,
               !row.configured && !isEditing && row.supported ? h('p', { className: 'pq-manager-meta' }, t('providerManagerNeedsSetup')) : null,
               row.entry.error ? h('p', { className: 'pq-manager-meta' }, t('providerManagerAdvanced')) : null,
@@ -2078,16 +2233,18 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                 h('p', null, t('providerManagerRemoveConfirm')), h('p', { className: 'pq-manager-note' }, t('providerManagerUiRemoveConfirmNote')),
                 h('div', { className: 'pq-manager-actions' },
                   h('button', { ref: removeCancelRef, type: 'button', className: 'pq-button', disabled: removingId === row.entry.provider, onClick: () => setConfirmId(null) }, t('providerManagerCancel')),
-                  h('button', { type: 'button', className: 'pq-button pq-manager-danger', disabled: removingId === row.entry.provider, onClick: () => { void confirmRemoval(row); } }, t(removingId === row.entry.provider ? 'providerManagerSaving' : 'providerManagerRemove')))) : null,
+                  h('button', { type: 'button', className: 'pq-button pq-manager-danger', disabled: removingId === row.entry.provider, onClick: () => requestNavigation(() => { void confirmRemoval(row); }, { credentialId: credentialsPanel }) }, t(removingId === row.entry.provider ? 'providerManagerSaving' : 'providerManagerRemove')))) : null,
+              credentialsPanel === 'codex' ? h('div', { className: 'pq-route-credential' }, h(CodexAuthorizationPanel, { active, drafts: authDrafts })) : null,
               h('div', { id: editorId, hidden: !isEditing }, isEditing ? renderEditor() : null));
           };
           return h('section', { className: 'pq-manager', 'aria-label': selectedCompany?.title || t('providerManagerTitle') },
-            selectedCompany ? h('button', { type: 'button', className: 'pq-button pq-provider-back', disabled: Boolean(target), onClick: backToCompanies }, `‹ ${t('providerManagerBackToCompanies')}`) : null,
+            h('div', { className: 'pq-sectionbar' }, selectedCompany ? h('button', { type: 'button', className: 'pq-button pq-provider-back', onClick: backToCompanies }, `‹ ${t('providerManagerBackToCompanies')}`) : null,
             h('div', { className: 'pq-manager-heading' },
               h('h3', { ref: headingRef, tabIndex: -1, className: 'pq-provider-detail-title' }, selectedCompany?.title || t('providerManagerTitle')),
               h('div', { className: 'pq-manager-heading-actions' },
-                h('button', { type: 'button', className: 'pq-button', disabled: Boolean(target) || state.status === 'loading', onClick: () => { setNotice(null); void manager.load(); } }, t('providerManagerRefresh')),
-                selectedCompany && companyAddable.length ? h('button', { ref: launcherRefFor('add'), type: 'button', className: 'pq-button pq-manager-primary', disabled: Boolean(target) || !state.writable || state.status === 'loading', onClick: () => { setAddOpen(value => !value); setAddProvider(''); setNotice(null); } }, t('providerManagerAdd')) : !selectedCompany && customAvailable ? h('button', { ref: launcherRefFor('add-custom'), type: 'button', className: 'pq-button pq-manager-primary', disabled: Boolean(target) || state.status === 'loading', onClick: () => openCustom('add-custom') }, t('providerManagerAddCustom')) : null)),
+                h('button', { type: 'button', className: 'pq-button', disabled: state.status === 'loading', onClick: () => requestNavigation(() => { void manager.load(); }, { restoreFocus: true }) }, t('providerManagerRefresh')),
+                selectedCompany && companyAddable.length ? h('button', { ref: launcherRefFor('add'), type: 'button', className: 'pq-button pq-manager-primary', disabled: !state.writable || state.status === 'loading', onClick: () => requestNavigation(() => { setAddOpen(value => !value); setAddProvider(''); }) }, t('providerManagerAdd')) : !selectedCompany && customAvailable ? h('button', { ref: launcherRefFor('add-custom'), type: 'button', className: 'pq-button pq-manager-primary', disabled: state.status === 'loading', onClick: () => openCustom('add-custom') }, t('providerManagerAddCustom')) : null)),
+              notice === 'providerLeaveBusy' ? h('p', { className: 'pq-manager-note pq-navigation-status', role: 'status' }, t(notice)) : null),
             h('p', { className: 'pq-muted' }, t(selectedCompany ? 'providerManagerCompanyIntro' : 'providerManagerIntro')),
             !selectedCompany ? h('div', { className: 'pq-company-search', role: 'search', 'aria-label': t('providerManagerCompanySearchLabel') },
               h('label', { htmlFor: companySearchId }, t('providerManagerCompanySearchLabel')),
@@ -2103,7 +2260,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               h('p', { className: 'pq-manager-error', role: 'alert' }, t('providerManagerLoadFailed'), errorDiagnostic ? h('small', { className: 'pq-manager-error-stage' }, errorDiagnostic) : null),
               diagnosticPanel) : null,
             state.status === 'loading' && !state.entries.length ? h('p', { className: 'pq-muted', role: 'status' }, t('providerManagerLoading')) : null,
-            notice ? h('p', { className: 'pq-manager-alert', role: 'status' }, t(notice)) : null,
+            notice && notice !== 'providerLeaveBusy' ? h('p', { className: 'pq-manager-alert', role: 'status' }, t(notice)) : null,
             removeError ? h('p', { className: 'pq-manager-error', role: 'alert' }, t(removeError)) : null,
             target && formMode === 'custom' ? h('article', { className: 'pq-manager-card' }, renderEditor()) : null,
             addOpen && selectedCompany ? h('section', { className: 'pq-manager-card', 'aria-label': t('providerManagerChoose') },
@@ -2115,7 +2272,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                     ...addableInView.map(row => h('option', { key: `${row.entry.settingsNs}:${row.entry.provider}`, value: JSON.stringify([row.entry.settingsNs, row.entry.provider]) }, `${row.entry.displayName} (${row.entry.provider})`)))),
                 h('button', { type: 'button', className: 'pq-button pq-manager-primary', disabled: !addProvider, onClick: () => {
                   const row = addableInView.find(candidate => JSON.stringify([candidate.entry.settingsNs, candidate.entry.provider]) === addProvider);
-                  if (row) { setAddOpen(false); openRow(row, 'create', 'add'); }
+                  if (row) openRow(row, 'create', 'add');
                 } }, t('providerManagerCatalog'))) : h('p', { className: 'pq-muted' }, t('providerManagerNoAddable'))) : null,
             !selectedCompany && !state.entries.length && state.status === 'ready' ? h('p', { className: 'pq-muted' }, t('providerManagerNoProviders')) : null,
             !selectedCompany && state.status === 'ready' && companyGroups.length > 0 && !visibleCompanyGroups.length ? h('p', { className: 'pq-manager-note' }, t('providerManagerCompanySearchEmpty')) : null,
@@ -2134,12 +2291,14 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               key: group.key,
               ref: launcherRefFor(`company:${group.key}`),
               type: 'button',
-              className: 'pq-provider-cell', disabled: Boolean(target),
+              className: 'pq-provider-cell',
               'aria-label': `${title}. ${routeSummary}. ${hostLabels.length ? hostLabels.join(', ') : t('providerManagerNoHostSummary')}. ${t('providerManagerCompanyCellHint')}`,
               onClick: () => openCompany(group),
             }, h(ProviderIcon, { group }), h('span', { className: 'pq-provider-cell-main' }, h('strong', { className: 'pq-provider-cell-title' }, title), h('span', { className: 'pq-muted' }, routeSummary), h('span', { className: 'pq-provider-cell-hosts' }, ...hostNodes), h('span', { className: 'pq-muted' }, t('providerManagerCompanyCellHint'))), h('span', { className: 'pq-provider-cell-chevron', 'aria-hidden': true }, '›')); })) : null,
             !selectedCompany && unsupported.length ? h('p', { className: 'pq-manager-note' }, `${t('providerManagerAdvanced')} ${unsupported.map(row => row.entry.provider).join(', ')}`) : null,
-            !selectedCompany && supported.length && !addable.length && state.writable ? h('p', { className: 'pq-manager-note' }, t('providerManagerNoAddable')) : null);
+            !selectedCompany && supported.length && !addable.length && state.writable ? h('p', { className: 'pq-manager-note' }, t('providerManagerNoAddable')) : null,
+             leaveRequest ? h(ProviderLeaveDialog, { titleId: leaveTitleId, source: leaveRequest.source, onKeep: () => setLeaveRequest(null),
+               onDiscard: () => { setLeaveRequest(null); leaveRequest.commit(); } }) : null);
         }
         function ProviderKeyHelp({ text, label, disabled }) {
           const [hovered, setHovered] = React.useState(false);
@@ -2169,6 +2328,32 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               onClick: () => { clearHide(); if (pinned) close(); else setPinned(true); } }, '?'),
             open ? h('span', { id: tooltipId, className: 'pq-key-help-tooltip', role: 'tooltip', onPointerEnter: () => { clearHide(); setHovered(true); } }, text) : null);
         }
+        function ProviderLeaveDialog({ titleId, source, onKeep, onDiscard }) {
+          const dialogRef = React.useRef(null);
+          const keepRef = React.useRef(onKeep);
+          keepRef.current = onKeep;
+          const keep = () => {
+            if (dialogRef.current?.open) dialogRef.current.close();
+            keepRef.current();
+            if (source?.isConnected && !source.disabled) source.focus({ preventScroll: true });
+          };
+          React.useEffect(() => {
+            const dialog = dialogRef.current;
+            try { dialog.showModal(); } catch { keep(); return; }
+            return () => { if (dialog.open) dialog.close(); };
+          }, []);
+          return h('dialog', { ref: dialogRef, className: 'pq-model-dialog pq-leave-dialog', 'aria-modal': true,
+            'aria-labelledby': titleId, 'aria-describedby': `${titleId}-description`,
+            onCancel: event => { event.preventDefault(); keep(); } },
+            h('div', { className: 'pq-model-dialog-content' }, h('h3', { id: titleId }, t('providerLeaveTitle')),
+              h('p', { id: `${titleId}-description`, className: 'pq-muted' }, t('providerLeaveDescription')),
+              h('div', { className: 'pq-manager-actions' },
+                h('button', { type: 'button', className: 'pq-button', autoFocus: true, onClick: keep }, t('providerLeaveKeep')),
+                h('button', { type: 'button', className: 'pq-button pq-manager-danger', onClick: () => {
+                  if (dialogRef.current?.open) dialogRef.current.close();
+                  onDiscard();
+                } }, t('providerLeaveDiscard')))));
+        }
         function ProviderDiscoveryDialog({ titleId, onDismiss, onFailure, triggerRef, fallbackRef, children }) {
           const dialogRef = React.useRef(null);
           const dismissRef = React.useRef(onDismiss);
@@ -2193,34 +2378,61 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             onClick: event => { if (event.target !== event.currentTarget) return; const rect = event.currentTarget.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dismissRef.current(); } },
             h('div', { className: 'pq-model-dialog-content' }, children));
         }
-        function ProviderModelReasoning({ row, capability, helpId, fieldRef, invalid, describedBy, onChange }) {
+        function ProviderModelReasoning({ row, metadata, capability, helpId, fieldRef, invalid, describedBy, onChange, canRestore = false, disabled = false }) {
           const field = 'reasoningEfforts';
-          const setEntries = entries => onChange({ reasoningEntries: entries, reasoningTouched: true });
           const entries = row.reasoningEntries;
+          const setEntries = reasoningEntries => onChange({ reasoningEntries, reasoningTouched: true });
+          const levelValue = level => {
+            if (capability.levelsOnly) return level;
+            return verifiedReasoningWires(capability, level)[0];
+          };
+          const showInherited = !row.reasoningTouched && row.reasoningMode === 'inherit' && metadata?.effectiveLevels == null && Array.isArray(metadata?.inheritedLevels);
+          const draftLevels = row.reasoningTouched
+            ? row.reasoningMode === 'disabled' ? [] : row.reasoningMode === 'custom' ? Object.keys(entries) : metadata?.inheritedLevels
+            : showInherited ? metadata.inheritedLevels : metadata?.effectiveLevels;
           const modes = [['inherit', 'Inherit'], ['disabled', 'Disabled'], ['custom', 'Custom']];
-          const unavailable = Object.keys(entries).filter(level => !capability.levels.includes(level) || capability.levelsOnly && entries[level] !== level);
-          return h('fieldset', { className: 'pq-manager-modalities' },
+          const unused = capability && row.reasoningMode === 'custom'
+            ? Object.keys(entries).filter(level => !capability.levels.includes(level) || capability.levelsOnly && entries[level] !== level) : [];
+          return h('fieldset', { className: 'pq-manager-modalities pq-reasoning-panel', disabled },
             h('legend', null, t('providerManagerReasoning')),
-            h('div', { className: 'pq-manager-field' }, h('select', { ref: fieldRef(field), value: row.reasoningMode, 'aria-label': t('providerManagerReasoning'), 'aria-invalid': invalid(field), 'aria-describedby': [helpId, describedBy(field)].filter(Boolean).join(' '), onChange: event => onChange({ reasoningMode: event.target.value, reasoningTouched: true }) },
-              ...modes.map(([value, label]) => h('option', { key: value, value }, t(`providerManagerReasoning${label}`))))),
-            h('p', { id: helpId, className: 'pq-manager-note' }, t('providerManagerReasoningHelp')),
-            row.reasoningMode === 'custom' ? h('div', null,
-              unavailable.length ? h('div', null, h('p', { className: 'pq-manager-note' }, t('providerManagerReasoningUnavailable')),
-                ...unavailable.map(level => h('button', { key: level, type: 'button', className: 'pq-button', onClick: () => {
-                  const next = { ...entries }; delete next[level]; setEntries(next);
-                } }, `${t('providerManagerReasoningRemove')} ${level}`))) : null,
-              h('div', { className: 'pq-manager-model-numbers' }, ...capability.levels.map(level => {
-              const included = Object.hasOwn(entries, level);
-              const blankAllowed = level === 'off' && capability.allowBlankOff;
-              return h('div', { key: level }, h('label', { className: 'pq-manager-check' }, h('input', { type: 'checkbox', checked: included, onChange: event => {
-                const next = { ...entries };
-                if (event.target.checked) next[level] = capability.levelsOnly ? level : blankAllowed ? null : '';
-                else delete next[level];
-                setEntries(next);
-              } }), h('span', null, level)),
-              !included || capability.levelsOnly ? null : h('label', { className: 'pq-manager-field' }, h('span', null, `${level} · ${t('providerManagerReasoningWire')}`),
-                h('input', { type: 'text', value: typeof entries[level] === 'string' ? entries[level] : '', autoComplete: 'off', spellCheck: false, placeholder: blankAllowed ? t('providerManagerReasoningOffBlank') : level, onChange: event => setEntries({ ...entries, [level]: blankAllowed && !event.target.value.trim() ? null : event.target.value }) })));
-              }))) : null);
+            h('p', { className: 'pq-manager-note', role: 'status' },
+              `${t(row.reasoningTouched ? 'providerManagerReasoningDraft' : showInherited ? 'providerManagerReasoningInherit' : 'providerManagerReasoningEffective')} · ${draftLevels?.length
+                ? draftLevels.join(' · ') : t(draftLevels ? 'providerManagerReasoningNone' : 'providerManagerReasoningUnconfirmed')}`),
+            (capability || canRestore) && row.reasoningMode !== 'inherit' ? h('button', { type: 'button', className: 'pq-button pq-manager-link',
+                onClick: () => onChange({ reasoningMode: 'inherit', reasoningEntries: {}, reasoningTouched: true }) }, t('providerManagerReasoningRestore')) : null,
+            !capability ? h('p', { className: 'pq-manager-note' }, t('providerManagerReasoningReadOnly')) : h(React.Fragment, null,
+              h('div', { className: 'pq-manager-field' }, h('select', { ref: fieldRef?.(field), value: row.reasoningMode,
+                'aria-label': t('providerManagerReasoning'), 'aria-invalid': invalid?.(field), 'aria-describedby': [helpId, describedBy?.(field)].filter(Boolean).join(' '),
+                onChange: event => {
+                  const reasoningMode = event.target.value;
+                  const selected = metadata?.effectiveLevels?.length ? metadata.effectiveLevels : metadata?.inheritedLevels ?? [];
+                  const reasoningEntries = reasoningMode === 'custom' && !Object.keys(entries).length
+                    ? Object.fromEntries(selected.filter(level => capability.levels.includes(level)).map(level => [level, levelValue(level)])) : entries;
+                  onChange({ reasoningMode, reasoningEntries, reasoningTouched: true });
+                } }, ...modes.map(([value, label]) => h('option', { key: value, value }, t(`providerManagerReasoning${label}`))))),
+              h('p', { id: helpId, className: 'pq-manager-note' }, t('providerManagerReasoningHelp')),
+              row.reasoningMode === 'custom' ? h('div', null,
+                unused.length ? h('div', null, h('p', { className: 'pq-manager-note' }, t('providerManagerReasoningUnavailable')),
+                  ...unused.map(level => h('button', { key: level, type: 'button', className: 'pq-button', onClick: () => {
+                    const next = { ...entries }; delete next[level]; setEntries(next);
+                  } }, `${t('providerManagerReasoningRemove')} ${level}`))) : null,
+                h('div', { className: 'pq-manager-model-numbers' }, ...capability.levels.map(level => h('label', { key: level, className: 'pq-manager-check' },
+                  h('input', { type: 'checkbox', checked: Object.hasOwn(entries, level), onChange: event => {
+                    const next = { ...entries };
+                    if (event.target.checked) next[level] = levelValue(level);
+                    else delete next[level];
+                    setEntries(next);
+                  } }), h('span', null, level)))),
+                !capability.levelsOnly && capability.levels.some(level => Object.hasOwn(entries, level))
+                  ? h('details', { className: 'pq-manager-connection' }, h('summary', null, t('providerManagerReasoningAdvanced')),
+                    h('div', { className: 'pq-manager-model-numbers' }, ...capability.levels.filter(level => Object.hasOwn(entries, level)).map(level => {
+                      const options = verifiedReasoningWires(capability, level);
+                      return h('label', { key: level, className: 'pq-manager-field' }, h('span', null, `${level} · ${t('providerManagerReasoningWire')}`),
+                        h('select', { value: options.includes(entries[level]) ? entries[level] ?? '' : 'unverified',
+                          onChange: event => setEntries({ ...entries, [level]: event.target.value || null }) },
+                          !options.includes(entries[level]) ? h('option', { value: 'unverified', disabled: true }, t('providerManagerReasoningUnconfirmed')) : null,
+                          ...options.map(wire => h('option', { key: wire ?? '', value: wire ?? '' }, wire ?? t('providerManagerReasoningOffBlank')))));
+                    }))) : null) : null));
         }
         function ProviderQuotaNavIcon({ size = 16 }) {
           return h('svg', { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.45, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, focusable: 'false' },
@@ -2230,7 +2442,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const paths = { drag: 'M6 6h12M6 12h12M6 18h12', right: 'm9 5 7 7-7 7', down: 'm5 9 7 7 7-7', trash: 'M4 7h16M9 7V4h6v3M7 7l1 14h8l1-14M10 10v7M14 10v7', plus: 'M12 5v14M5 12h14' };
           return h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, focusable: false }, h('path', { d: paths[name] || paths.right }));
         }
-        function ProviderManagerEditor({ manager, target, mode, onBack, onSaved }) {
+        function ProviderManagerEditor({ manager, target, mode, onBack, onSaved, draftRef }) {
           React.useSyncExternalStore(callback => ctx.locale.subscribe(callback), () => ctx.locale.getSnapshot());
           const state = useProviderManager(manager);
           const t = ctx.locale.bind(NS);
@@ -2276,6 +2488,11 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const [formError, setFormError] = React.useState(null);
           const [catalogErrorId, setCatalogErrorId] = React.useState(null);
           const [retainedModelIds, setRetainedModelIds] = React.useState(null);
+          const [reasoningModels, setReasoningModels] = React.useState(null);
+          const [reasoningDrafts, setReasoningDrafts] = React.useState(() => new Map());
+          const [reasoningSearch, setReasoningSearch] = React.useState('');
+          const [reasoningLoads, setReasoningLoads] = React.useState('idle');
+          const [reasoningRetry, setReasoningRetry] = React.useState(0);
           const [retentionBusy, setRetentionBusy] = React.useState(false);
           const [retentionError, setRetentionError] = React.useState(false);
           const retentionController = React.useRef(null);
@@ -2297,6 +2514,17 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const currentRevision = namespace?.revision;
           const stale = !profileCommittedRef.current && Number.isFinite(openedRevision.current) && Number.isFinite(currentRevision) && openedRevision.current !== currentRevision;
           const routeId = isNewCustom ? routeDraft.trim() : target.entry.provider;
+          React.useEffect(() => {
+            if (namespaceId !== 'llm-pi-ai' || isNewCustom || !routeId) return;
+            const controller = new AbortController();
+            setReasoningLoads('loading');
+            void manager.readReasoningModels(routeId, controller.signal).then(models => {
+              if (controller.signal.aborted) return;
+              setReasoningModels(models);
+              setReasoningLoads(models ? 'ready' : 'unavailable');
+            });
+            return () => controller.abort();
+          }, [manager, namespaceId, isNewCustom, routeId, currentRevision, reasoningRetry]);
           const path = isNewCustom ? ['providers', routeId] : target.path ?? target.entry.settingsPath;
           const schemaRoot = namespace ? schema.rehydrate(namespace.schema) : undefined;
           const profileNode = namespace && path.length && routeId ? schema.nodeAtPath(schemaRoot, path) : undefined;
@@ -2313,7 +2541,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const [retryMode, setRetryMode] = React.useState(() => userRetryPolicy === undefined ? 'inherit' : typeof userRetryPolicy?.mode === 'string' ? userRetryPolicy.mode : inheritedRetryMode);
           const [retryTouched, setRetryTouched] = React.useState(false);
           const retryModeLabel = value => t(value === 'normal' ? 'providerManagerRetryNormal' : value === 'always' ? 'providerManagerRetryAlways' : value);
-          const reasoningCapability = modelNode === undefined ? null : providerReasoningCapabilities(schema.nodeAtPath(modelNode, ['0', 'reasoningEfforts']), typeof openedProfile.api === 'string' || isCustomRoute ? protocol : undefined);
+          const reasoningSchema = modelNode === undefined ? null : providerReasoningCapabilities(schema.nodeAtPath(modelNode, ['0', 'reasoningEfforts']), typeof openedProfile.api === 'string' || isCustomRoute ? protocol : undefined);
           const modelValue = modelRows.map(providerModelDraftValue);
           const bundledCatalog = !isNewCustom && isBundledProviderCatalog(target.entry, path);
           const stockCatalog = bundledCatalog && isStockProviderCatalog(target.entry, path, openedProfile);
@@ -2358,7 +2586,54 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               urlValid = (url.protocol === 'http:' || url.protocol === 'https:') && Boolean(url.hostname) && !url.username && !url.password;
             } catch { urlValid = false; }
           }
-          const modelIssue = useDefaultCatalog ? null : providerModelIssue(modelValue, isCustomRoute) ?? providerReasoningIssue(modelRows, reasoningCapability, protocolTouched && protocol !== openedProfile.api);
+          const metadataFor = id => reasoningModels?.get(id);
+          const capabilityFor = row => !endpointChanged && !protocolChanged && !isNewCustom && row.id === row.source.id
+            ? verifiedModelReasoningCapability(reasoningSchema, metadataFor(row.id)) : null;
+          const implicitReasoning = catalogRouteUnchanged && openedUsesNative && useDefaultCatalog && !catalogChoiceTouched && target.configured;
+          const userOverrides = openedNamespace ? schema.getPath(openedNamespace.user, overridesPath) : undefined;
+          const inheritedOverrides = openedNamespace ? schema.getPath(openedNamespace.base, overridesPath) : undefined;
+          const nativeOverride = (dict, id) => dict && Object.hasOwn(dict, id) ? dict[id]?.reasoningEfforts : undefined;
+          const nativeRow = model => {
+            const user = nativeOverride(userOverrides, model.id);
+            const inherited = nativeOverride(inheritedOverrides, model.id);
+            const source = sameProviderReasoning(user, inherited) ? { id: model.id, name: model.name }
+              : { id: model.id, name: model.name, reasoningEfforts: user };
+            return reasoningDrafts.get(model.id) ?? providerModelDraftRow(source, `native:${model.id}`);
+          };
+          const nativeCapabilityFor = row => implicitReasoning && validCatalogModelId(row.id) && !['__proto__', 'constructor', 'prototype'].includes(row.id)
+            ? verifiedModelReasoningCapability(providerReasoningCapabilities(schema.nodeAtPath(schemaRoot, [...overridesPath, row.id, 'reasoningEfforts'])), metadataFor(row.id)) : null;
+          const shownReasoningModels = implicitReasoning && reasoningModels
+            ? [...reasoningModels.values()].filter(model => `${model.name} ${model.id}`.toLowerCase().includes(reasoningSearch.trim().toLowerCase())).slice(0, 80) : [];
+          const nativeReasoningRows = [...reasoningDrafts.values()];
+          const nativeReasoningOps = implicitReasoning
+            ? providerReasoningOverrideOperations(path, nativeReasoningRows, userOverrides, inheritedOverrides, openedProfile.modelOverrides) : [];
+          const nativeReasoningPending = nativeReasoningOps.length > 0 || !implicitReasoning && nativeReasoningRows.length > 0;
+          const nativeCanRestore = row => implicitReasoning && !!metadataFor(row.id)
+            && schema.nodeAtPath(schemaRoot, [...overridesPath, row.id, 'reasoningEfforts']) !== undefined
+            && nativeOverride(userOverrides, row.id) !== undefined;
+          const canRestore = row => !endpointChanged && !protocolChanged && !isNewCustom && !!reasoningSchema
+            && row.id === row.source.id && row.source.reasoningEfforts !== undefined;
+          const nativeReasoningIssue = providerReasoningIssue(nativeReasoningRows, nativeCapabilityFor, false, nativeCanRestore);
+          const touchedReasoningRows = [...nativeReasoningRows, ...modelRows.filter(row => row.reasoningTouched)];
+          const reasoningRouteChanged = touchedReasoningRows.length > 0 && (endpointChanged || protocolChanged
+            || modelRows.some(row => row.reasoningTouched && row.id !== row.source.id));
+          const requiredReasoning = openedProfile.reasoning;
+          const dropsReasoningDefault = typeof requiredReasoning === 'string' && touchedReasoningRows.some(row => {
+            if (row.reasoningMode === 'disabled') return requiredReasoning !== 'off';
+            if (row.reasoningMode === 'custom') return !Object.hasOwn(row.reasoningEntries, requiredReasoning);
+            const inherited = nativeOverride(inheritedOverrides, row.id);
+            const levels = inherited === false ? [] : inherited && typeof inherited === 'object' ? Object.keys(inherited) : metadataFor(row.id)?.inheritedLevels;
+            return Array.isArray(levels) && (levels.length > 0 || requiredReasoning !== 'off') && !levels.includes(requiredReasoning);
+          });
+          const clearReasoningDrafts = () => {
+            setReasoningDrafts(new Map());
+            setModelRows(rows => rows.map(row => {
+              if (!row.reasoningTouched) return row;
+              const original = providerModelDraftRow(row.source, row.draftKey);
+              return { ...row, reasoningTouched: false, reasoningMode: original.reasoningMode, reasoningEntries: original.reasoningEntries };
+            }));
+          };
+          const modelIssue = useDefaultCatalog ? null : providerModelIssue(modelValue, isCustomRoute) ?? providerReasoningIssue(modelRows, capabilityFor, false, canRestore);
           const modelFailure = modelIssue?.kind ?? null;
           const customProtocolChoices = target.protocolChoices?.length ? target.protocolChoices : manager.protocolChoices(namespace);
           const protocolRequiresKey = isCustomRoute && protocol === 'google-generative-ai';
@@ -2367,7 +2642,9 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const inheritedRouteApi = namespace ? schema.getPath(namespace.base, [...path, 'api']) : undefined;
           const routeMetaNeedsConfirm = !isNewCustom && unknownCatalogModels.length > 0 && !protocolTouched && Boolean(protocol) && !hasUserRouteApi && inheritedRouteApi === undefined;
           let validationKey = null;
-          if (isNewCustom && !validProviderRouteId(routeId)) validationKey = 'providerManagerUiRouteIdInvalid';
+          if (reasoningRouteChanged) validationKey = 'providerManagerReasoningRouteChanged';
+          else if (dropsReasoningDefault) validationKey = 'providerManagerReasoningKeepDefault';
+          else if (isNewCustom && !validProviderRouteId(routeId)) validationKey = 'providerManagerUiRouteIdInvalid';
           else if (routeTaken) validationKey = 'providerManagerUiRouteIdTaken';
           else if (isCustomRoute && !urlText) validationKey = 'providerManagerUiBaseUrlInvalid';
           else if (!urlValid) validationKey = 'providerManagerUiBaseUrlInvalid';
@@ -2378,7 +2655,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           else if (modelFailure === 'duplicate') validationKey = 'providerManagerUiDuplicateModel';
           else if (modelFailure === 'capacity') validationKey = 'providerManagerUiModelCapacityInvalid';
           else if (modelFailure === 'modalities') validationKey = 'providerManagerUiModelModalitiesInvalid';
-           else if (modelFailure === 'reasoning') validationKey = 'providerManagerReasoningInvalid';
+           else if (modelFailure === 'reasoning' || nativeReasoningIssue) validationKey = 'providerManagerReasoningInvalid';
           else if (modelFailure) validationKey = 'providerManagerUiModelIdRequired';
           else if (routeMetaNeedsConfirm && !routeMetaConfirmed) validationKey = 'providerManagerUnknownCatalogConfirmRequired';
           if (isCustomRoute && !customProtocolChoices.length) validationKey = 'providerManagerNoCustomNamespace';
@@ -2451,7 +2728,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             }
           }
           async function addManualModel() {
-            if (profileDisabled || hasModelOverrides || retentionBusy) return;
+            if (profileDisabled || hasModelOverrides || nativeReasoningPending || retentionBusy) return;
             const sources = useDefaultCatalog ? await readInheritedSources() : null;
             if (useDefaultCatalog && !sources) return;
             const inheritedBase = sources?.map(makeModelDraft);
@@ -2464,7 +2741,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             revealModel(row);
           }
           async function customizeCatalog() {
-            if (profileDisabled || hasModelOverrides || retentionBusy) return;
+            if (profileDisabled || hasModelOverrides || nativeReasoningPending || retentionBusy) return;
             const sources = await readInheritedSources();
             if (!sources) return;
             const rows = sources.map(makeModelDraft);
@@ -2545,7 +2822,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             }
           }
           async function appendSelectedCandidates() {
-            if (profileDisabled || hasModelOverrides || discoveryBusy || retentionBusy || !discoveryOpen) return;
+            if (profileDisabled || hasModelOverrides || nativeReasoningPending || discoveryBusy || retentionBusy || !discoveryOpen) return;
             const sources = useDefaultCatalog ? await readInheritedSources() : null;
             if (useDefaultCatalog && !sources) return;
             const currentIds = new Set((sources ?? modelRows).map(row => row.id.trim()).filter(Boolean));
@@ -2613,6 +2890,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                   if (bundledCatalog && target.useDefaultCatalog && !inheritedSources) { setFormError('providerManagerCatalogRetainFailed'); return; }
                   addFieldOperation(ops, 'models', nextModels, true);
                 }
+                if (implicitReasoning && !shouldSetModels) ops.push(...nativeReasoningOps);
                 if (baseTouched) addFieldOperation(ops, 'baseURL', urlText || undefined, true);
                 if (shouldSetModels && unknownCatalogModels.length && routeMetaConfirmed) {
                   const hasUserApi = namespace ? schema.hasPath(namespace.user, [...path, 'api']) : false;
@@ -2678,7 +2956,19 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               setBusy(false);
             }
           }
-          const hasChanges = isNewCustom || baseTouched || displayTouched || protocolTouched || modelsTouched || catalogChoiceTouched || retryTouched || keyDraft.trim().length > 0;
+          const hasChanges = nativeReasoningPending || isNewCustom || baseTouched || displayTouched || protocolTouched || modelsTouched || catalogChoiceTouched || retryTouched || keyDraft.trim().length > 0;
+          const wasDefault = !isNewCustom && target.useDefaultCatalog === true;
+          const initialRetryMode = userRetryPolicy === undefined ? 'inherit' : typeof userRetryPolicy?.mode === 'string' ? userRetryPolicy.mode : inheritedRetryMode;
+          const dirty = keyDraft.length > 0 || !profileCommitted && (nativeReasoningPending ||
+            isNewCustom && routeDraft.length > 0 || baseURL !== initialBaseURL
+            || displayName !== (openedProfile.displayName ?? '') || protocol !== (openedProfile.api ?? target.protocolChoices?.[0] ?? '')
+            || retryMode !== initialRetryMode || useDefaultCatalog !== wasDefault
+            || modelsTouched && !useDefaultCatalog && JSON.stringify(modelValue) !== JSON.stringify(openedProfile.models ?? []));
+          React.useLayoutEffect(() => {
+            const snapshot = { dirty, busy };
+            draftRef.current = snapshot;
+            return () => { if (draftRef.current === snapshot) draftRef.current = null; };
+          }, [draftRef, dirty, busy]);
           const saveDisabled = busy || retentionBusy || readOnly || stale || Boolean(validationKey) || !hasChanges || (isCustomRoute && profileNode === undefined && !profileCommittedRef.current);
           const editorDisabled = profileDisabled || retentionBusy;
           const retentionNotice = retentionBusy ? h('p', { className: 'pq-manager-note', role: 'status' }, t('providerManagerCatalogRetaining'))
@@ -2695,7 +2985,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             h('h3', { ref: backButtonRef, tabIndex: -1, className: 'pq-manager-inline-title' }, isNewCustom ? t('providerManagerCustom') : displayName.trim() || target.entry.displayName || target.entry.provider),
             stale ? h('div', { className: 'pq-manager-error', role: 'alert' },
               h('p', null, t('providerManagerChanged')),
-              h('button', { type: 'button', className: 'pq-button', disabled: busy, onClick: async () => { await manager.load(); onBack(); } }, t('providerManagerDiscardReload'))) : null,
+              h('button', { type: 'button', className: 'pq-button', disabled: busy, onClick: () => onBack(() => { void manager.load(); }) }, t('providerManagerDiscardReload'))) : null,
             readOnly ? h('div', { className: 'pq-manager-alert', role: 'status' }, h('p', null, t('providerManagerReadOnly')), h('button', { type: 'button', className: 'pq-button', disabled: busy || state.status === 'loading', onClick: () => { void manager.load(); } }, t('providerManagerRefresh'))) : null,
              h('section', { className: 'pq-manager-form-section', 'aria-label': t('providerManagerAuthentication') },
                keylessNativeAuth ? h('p', { className: 'pq-manager-note' }, t('providerManagerNativeAuth')) : null,
@@ -2728,9 +3018,42 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                  retryMode !== 'inherit' && !retryBranches.some(entry => entry.mode === retryMode) ? h('option', { value: retryMode, disabled: true }, t('providerManagerRetryCurrent')) : null)) : null,
              retryMode === 'always' || retryMode === 'inherit' && inheritedRetryMode === 'always' ? h('p', { className: 'pq-manager-note' }, t('providerManagerRetryAlwaysHint')) : null,
             !isCustomRoute && typeof target.entry.defaultBaseURL === 'string' && !baseURL ? h('p', { className: 'pq-manager-note' }, t('providerManagerAdvanced')) : null),
-            modelNode !== undefined ? h('section', { className: 'pq-manager-model-section', 'aria-label': t('providerManagerModels') },
+            reasoningRouteChanged || dropsReasoningDefault ? h('div', { className: 'pq-manager-error', role: 'alert' },
+               h('p', null, reasoningRouteChanged ? t('providerManagerReasoningRouteChanged') : `${t('providerManagerReasoningKeepDefault')} · ${requiredReasoning}`),
+               h('button', { type: 'button', className: 'pq-button', disabled: editorDisabled, onClick: clearReasoningDrafts }, t('providerManagerReasoningDiscard'))) : null,
+             reasoningLoads === 'unavailable' ? h('div', { className: 'pq-manager-note', role: 'status' }, t('providerManagerReasoningReadOnly'), ' ',
+               h('button', { type: 'button', className: 'pq-button', disabled: busy, onClick: () => setReasoningRetry(value => value + 1) }, t('providerManagerRetryDiscovery'))) : null,
+             implicitReasoning ? h('details', { className: 'pq-manager-connection pq-native-reasoning' },
+               h('summary', null, t('providerManagerReasoningCatalog')),
+               h('p', { className: 'pq-manager-note' }, t('providerManagerReasoningCatalogHelp')),
+               nativeReasoningIssue ? h('p', { className: 'pq-manager-error', role: 'alert' },
+                 `${nativeReasoningRows[nativeReasoningIssue.index].id} · ${t('providerManagerReasoningInvalid')}`) : null,
+               reasoningLoads === 'loading' ? h('p', { className: 'pq-manager-note', role: 'status' }, t('loading'))
+                 : !reasoningModels ? h('p', { className: 'pq-manager-note', role: 'status' }, t('providerManagerReasoningUnconfirmed')) : h(React.Fragment, null,
+                   h('input', { type: 'search', className: 'pq-settings-input', value: reasoningSearch, maxLength: 200,
+                     'aria-label': t('providerManagerModelSearch'), placeholder: t('providerManagerModelSearch'), onChange: event => setReasoningSearch(event.target.value.slice(0, 200)) }),
+                   !shownReasoningModels.length ? h('p', { className: 'pq-manager-note', role: 'status' }, t('providerManagerModelSearchEmpty')) : null,
+                   reasoningModels.size > 80 ? h('p', { className: 'pq-manager-note' }, t('providerManagerReasoningSearchMore')) : null,
+                   ...shownReasoningModels.map((model, index) => {
+                     const row = nativeRow(model);
+                     const capability = nativeCapabilityFor(row);
+                     const inherited = nativeOverride(inheritedOverrides, model.id) === undefined ? model.inheritedLevels : null;
+                     const shown = row.reasoningTouched ? row.reasoningMode === 'custom' ? Object.keys(row.reasoningEntries)
+                       : row.reasoningMode === 'disabled' ? [] : inherited : model.effectiveLevels ?? (row.reasoningMode === 'inherit' ? inherited : null);
+                     return h('details', { key: model.id, className: 'pq-manager-connection' },
+                       h('summary', null, model.name || model.id, ' · ', shown?.length ? shown.join(' · ')
+                         : t(shown ? 'providerManagerReasoningNone' : 'providerManagerReasoningUnconfirmed')),
+                       h(ProviderModelReasoning, { row, metadata: { ...model, inheritedLevels: inherited }, capability, canRestore: nativeCanRestore(row), disabled: editorDisabled,
+                         helpId: `${modelEditorId}-native-reasoning-${index}-help`,
+                         onChange: values => setReasoningDrafts(current => {
+                           const next = new Map(current);
+                           next.set(model.id, { ...(next.get(model.id) ?? row), ...values });
+                           return next;
+                         }) }));
+                   }))) : null,
+             modelNode !== undefined ? h('section', { className: 'pq-manager-model-section', 'aria-label': t('providerManagerModels') },
               h('div', { className: 'pq-manager-model-heading' }, h('div', null, h('h4', null, t('providerManagerModels'), useDefaultCatalog && !inheritedSources ? null : h('span', { className: 'pq-manager-model-count' }, ` · ${shownModelRows.length}`)), hasInheritedCatalog || hasUserCatalog ? h('span', { className: 'pq-manager-note' }, t(useDefaultCatalog ? 'providerManagerCatalogInherited' : 'providerManagerCatalogCustomized')) : null),
-                h('div', { className: 'pq-manager-catalog-actions' }, hasInheritedCatalog ? h('button', { type: 'button', className: 'pq-manager-link', disabled: editorDisabled || (useDefaultCatalog && hasModelOverrides), onClick: useDefaultCatalog ? () => { void customizeCatalog(); } : restoreCatalog }, t(useDefaultCatalog ? 'providerManagerCustomizeModels' : 'providerManagerRestoreModels')) : null, h('button', { type: 'button', className: 'pq-manager-link', ref: fetchModelsButtonRef, 'aria-describedby': `${discoveryTitleId}-help`, disabled: editorDisabled || discoveryBusy || !namespace, onClick: () => { void discover(); } }, t(discoveryBusy ? 'providerManagerUiDiscovering' : 'providerManagerFetchModels')))),
+                h('div', { className: 'pq-manager-catalog-actions' }, hasInheritedCatalog ? h('button', { type: 'button', className: 'pq-manager-link', disabled: editorDisabled || (useDefaultCatalog && (hasModelOverrides || nativeReasoningPending)), onClick: useDefaultCatalog ? () => { void customizeCatalog(); } : restoreCatalog }, t(useDefaultCatalog ? 'providerManagerCustomizeModels' : 'providerManagerRestoreModels')) : null, h('button', { type: 'button', className: 'pq-manager-link', ref: fetchModelsButtonRef, 'aria-describedby': `${discoveryTitleId}-help`, disabled: editorDisabled || discoveryBusy || !namespace, onClick: () => { void discover(); } }, t(discoveryBusy ? 'providerManagerUiDiscovering' : 'providerManagerFetchModels')))),
               h('p', { id: `${discoveryTitleId}-help`, className: 'pq-manager-note' }, t('providerManagerUiDiscoveryHelp')),
               hasModelOverrides ? h('p', { className: 'pq-manager-note', role: 'status' }, t('providerManagerModelOverridesBlock')) : null,
               !discoveryOpen ? retentionNotice : null,
@@ -2781,18 +3104,18 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                            const modalities = event.target.checked ? [...new Set([...row.modalities, modality])] : row.modalities.filter(value => value !== modality);
                            updateModel(index, { modalities, inputTouched: true });
                          } }), h('span', null, t(`providerManagerUiInput${modality[0].toUpperCase()}${modality.slice(1)}`))))),
-                      reasoningCapability ? h(ProviderModelReasoning, { row, capability: reasoningCapability, helpId: `${advancedId}-reasoning-help`, fieldRef, invalid, describedBy, onChange: values => updateModel(index, values) }) : null));
+                      reasoningSchema ? h(ProviderModelReasoning, { row, metadata: metadataFor(row.id), capability: capabilityFor(row), canRestore: canRestore(row), helpId: `${advancedId}-reasoning-help`, fieldRef, invalid, describedBy, onChange: values => updateModel(index, values) }) : null));
                })) : h('p', { className: 'pq-manager-note', role: 'status' }, modelQuery ? t('providerManagerModelSearchEmpty') : useDefaultCatalog ? t('providerManagerUiDefaultCatalogNote') : t('providerManagerUiNoModelsYet')),
                modelDraftNotice ? h('p', { className: 'pq-manager-note', role: 'status' }, t(modelDraftNotice)) : null,
                modelOrderAnnouncement ? h('p', { className: 'pq-sr-only', role: 'status' }, modelOrderAnnouncement) : null,
-              h('button', { type: 'button', className: 'pq-button', ref: addModelButtonRef, disabled: editorDisabled || hasModelOverrides, onClick: () => { void addManualModel(); } }, h(ProviderModelIcon, { name: 'plus' }), t('providerManagerAddModel'))) : h('p', { className: 'pq-manager-note' }, t('providerManagerAdvanced')),
+              h('button', { type: 'button', className: 'pq-button', ref: addModelButtonRef, disabled: editorDisabled || hasModelOverrides || nativeReasoningPending, onClick: () => { void addManualModel(); } }, h(ProviderModelIcon, { name: 'plus' }), t('providerManagerAddModel'))) : h('p', { className: 'pq-manager-note' }, t('providerManagerAdvanced')),
              ),
             formError ? h('div', { ref: formErrorRef, className: 'pq-manager-save-error', role: 'alert', tabIndex: -1 },
               h('p', null, t(formError)),
               catalogErrorId && ['providerManagerSaveCatalogRetry', 'providerManagerSaveRejectedCatalog'].includes(formError)
                 ? h('code', null, catalogErrorId) : null) : null,
             h('div', { className: 'pq-manager-actions pq-manager-footer' },
-              h('button', { type: 'button', className: 'pq-button', disabled: busy, onClick: onBack }, t('providerManagerCancel')),
+              h('button', { type: 'button', className: 'pq-button', disabled: busy, onClick: () => onBack() }, t('providerManagerCancel')),
               h('button', { type: 'button', className: 'pq-button pq-manager-primary', disabled: saveDisabled, onClick: () => { void save(); } }, t(busy ? 'providerManagerSaving' : 'providerManagerSave'))),
             discoveryOpen ? h(ProviderDiscoveryDialog, { titleId: discoveryTitleId, onDismiss: closeDiscovery, onFailure: () => { closeDiscovery(); setFormError('providerManagerDialogUnavailable'); }, triggerRef: fetchModelsButtonRef, fallbackRef: backButtonRef },
               h('header', { className: 'pq-model-dialog-header' }, h('h3', { id: discoveryTitleId }, t('providerManagerFetchModels')),
@@ -2819,11 +3142,28 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               h('footer', { className: 'pq-model-dialog-footer' }, h('p', { className: 'pq-manager-note' }, t('providerManagerDiscoveryDraftHint')),
                 hasModelOverrides ? h('p', { className: 'pq-manager-note' }, t('providerManagerModelOverridesBlock')) : null, retentionNotice,
                 h('div', { className: 'pq-manager-actions' }, h('button', { type: 'button', className: 'pq-button', onClick: closeDiscovery }, t('providerManagerCancel')),
-                  h('button', { type: 'button', className: 'pq-button pq-manager-primary', disabled: profileDisabled || discoveryBusy || retentionBusy || hasModelOverrides || selectedCandidateCount === 0, onClick: () => { void appendSelectedCandidates(); } }, `${t('providerManagerUiAddSelected')} (${selectedCandidateCount})`)))) : null);
+                  h('button', { type: 'button', className: 'pq-button pq-manager-primary', disabled: profileDisabled || discoveryBusy || retentionBusy || hasModelOverrides || nativeReasoningPending || selectedCandidateCount === 0, onClick: () => { void appendSelectedCandidates(); } }, `${t('providerManagerUiAddSelected')} (${selectedCandidateCount})`)))) : null);
         }
-        function ProviderSettings({ rows, loading, error, colorThresholds }) {
+        function ProviderSettings({ rows, loading, error, colorThresholds, navigationRef }) {
           React.useSyncExternalStore(callback => ctx.locale.subscribe(callback), () => ctx.locale.getSnapshot());
           const [selectedKey, setSelectedKey] = React.useState(null);
+          const drafts = React.useRef(new Map());
+          const leaveTitleId = React.useId();
+          const [leaveRequest, setLeaveRequest] = React.useState(null);
+          const [navigationBusy, setNavigationBusy] = React.useState(false);
+          const requestNavigation = (commit, source) => {
+            if (leaveRequest) return;
+            const draft = drafts.current.get('admin');
+            const decision = providerLeaveDecision([draft]);
+            if (decision === 'blocked') { setNavigationBusy(true); return; }
+            const leave = () => { setNavigationBusy(false); draft?.discard?.(); commit(); };
+            if (decision === 'confirm') setLeaveRequest({ commit: leave, source: source ?? document.activeElement });
+            else leave();
+          };
+          React.useLayoutEffect(() => {
+            navigationRef.current = requestNavigation;
+            return () => { if (navigationRef.current === requestNavigation) navigationRef.current = null; };
+          });
           const viewFocusRef = React.useRef(null); const previousSelectedKey = React.useRef(selectedKey);
           const groups = COMPANY_FILTERS.flatMap(option => {
             const routes = rows.filter(row => providerCompany(row) === option.key);
@@ -2833,20 +3173,20 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const selected = groups.find(group => group.key === selectedKey);
           React.useEffect(() => { if (previousSelectedKey.current !== selectedKey) { previousSelectedKey.current = selectedKey; viewFocusRef.current?.focus({ preventScroll: true }); } }, [selectedKey]);
           if (selected) {
-            const adminRoutes = selected.routes.filter(row => row.kind === 'openai');
-            const codexRoutes = selected.key === 'openai' ? selected.routes.filter(row => row.kind === 'codex') : [];
+            const billingRoutes = billingRoutesForQuotaGroup(selected);
             return h('section', { className: 'pq-provider-settings' },
-              h('button', { type: 'button', className: 'pq-button pq-provider-back', ref: viewFocusRef, onClick: () => setSelectedKey(null) }, `‹ ${t('providerSettingsBack')}`),
+              h('div', { className: 'pq-sectionbar' }, h('button', { type: 'button', className: 'pq-button pq-provider-back', ref: viewFocusRef, onClick: event => requestNavigation(() => setSelectedKey(null), event.currentTarget) }, `‹ ${t('providerSettingsBack')}`),
+                 navigationBusy ? h('p', { className: 'pq-manager-note pq-navigation-status', role: 'status' }, t('providerLeaveBusy')) : null),
               h('h3', { className: 'pq-provider-detail-title' }, selected.title || t(selected.label)),
               h('p', { className: 'pq-muted' }, t('providerSettingsIntro')),
               h('h4', { className: 'pq-provider-routes-title' }, `${t('providerRoutes')} (${selected.routes.length})`),
               ...selected.routes.map(row => h('section', { key: row.id, className: 'pq-provider-route' },
                 h('div', { className: 'pq-provider-route-heading' }, h('strong', null, providerName(row)), h('code', null, row.id)),
                 h(Row, { row, loading, compact: true, colorThresholds }))),
-              codexRoutes.length ? h(CodexAuthorizationPanel) : null,
-              adminRoutes.length ? h('section', { className: 'pq-provider-extra-settings' },
-                h('h4', { className: 'pq-provider-routes-title' }, t('providerAdditionalSettings')),
-                h(OpenAIExtraSettings, { routes: adminRoutes })) : codexRoutes.length ? null : h('p', { className: 'pq-note' }, t('providerSettingsNoExtra')));
+              billingRoutes.length ? h(OpenAIExtraSettings, { routes: billingRoutes, active: true, drafts }) : null,
+              selected.routes.some(row => row.kind === 'codex') ? h('p', { className: 'pq-note' }, t('providerSettingsCodexMoved')) : null,
+              leaveRequest ? h(ProviderLeaveDialog, { titleId: leaveTitleId, source: leaveRequest.source,
+                onKeep: () => setLeaveRequest(null), onDiscard: () => { setLeaveRequest(null); leaveRequest.commit(); } }) : null);
           }
           return h('section', { className: 'pq-provider-settings' },
             h('h3', { ref: viewFocusRef, tabIndex: -1, className: 'pq-provider-detail-title' }, t('providerSettingsTitle')),
@@ -2862,15 +3202,23 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const [tab, setTab] = React.useState('models');
           const [modelsVisited, setModelsVisited] = React.useState(true);
           const tabRefs = React.useRef({});
+          const modelNavigationRef = React.useRef(null);
+          const quotaNavigationRef = React.useRef(null);
           const tabs = ['models', 'providers', 'colors'];
-          const selectTab = id => { if (id === 'models') setModelsVisited(true); setTab(id); };
+          const selectTab = (id, focus = false, source) => {
+            if (id === tab) return;
+            const commit = () => { if (id === 'models') setModelsVisited(true); setTab(id); if (focus) tabRefs.current[id]?.focus(); };
+            const guard = tab === 'models' ? modelNavigationRef.current : tab === 'providers' ? quotaNavigationRef.current : null;
+            if (guard) guard(commit, tabRefs.current[tab] ?? source);
+            else commit();
+          };
           React.useEffect(() => { if (!tabs.includes(tab)) selectTab('models'); }, [tab]);
           const tabKey = event => {
             let target;
             if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') target = tabs[(tabs.indexOf(tab) + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
             else if (event.key === 'Home') target = tabs[0];
             else if (event.key === 'End') target = tabs[tabs.length - 1];
-            if (target) { event.preventDefault(); selectTab(target); tabRefs.current[target]?.focus(); }
+            if (target) { event.preventDefault(); selectTab(target, true); }
           };
           const tabLabel = id => t(id === 'colors' ? 'colorsTab' : id === 'models' ? 'providerManagerTab' : 'providerSettingsTab');
           return h('section', { className: 'pq-page', 'aria-label': t('title') }, h('style', null, css),
@@ -2878,12 +3226,12 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             h('div', { className: 'pq-tabs', role: 'tablist', 'aria-label': t('title'), onKeyDown: tabKey }, ...tabs.map(id => h('button', {
               key: id, id: `pq-tab-${id}`, type: 'button', role: 'tab', className: 'pq-tab',
               ref: node => { tabRefs.current[id] = node; }, 'aria-selected': tab === id, 'aria-controls': `pq-panel-${id}`,
-              tabIndex: tab === id ? 0 : -1, onClick: () => selectTab(id),
+              tabIndex: tab === id ? 0 : -1, onClick: event => selectTab(id, false, event.currentTarget),
             }, tabLabel(id)))),
-            h('div', { id: 'pq-panel-models', role: 'tabpanel', 'aria-labelledby': 'pq-tab-models', className: 'pq-tab-panel', hidden: tab !== 'models', tabIndex: 0 }, modelsVisited ? h(ProviderManager, { manager: providerManager }) : null),
+            h('div', { id: 'pq-panel-models', role: 'tabpanel', 'aria-labelledby': 'pq-tab-models', className: 'pq-tab-panel', hidden: tab !== 'models', tabIndex: 0 }, modelsVisited ? h(ProviderManager, { manager: providerManager, active: tab === 'models', navigationRef: modelNavigationRef }) : null),
             h('div', { id: 'pq-panel-providers', role: 'tabpanel', 'aria-labelledby': 'pq-tab-providers', className: 'pq-tab-panel', hidden: tab !== 'providers', tabIndex: 0 }, tab === 'providers' ? h(React.Fragment, null,
               state.error ? h('p', { role: 'alert', className: 'pq-error' }, t('serviceError')) : null,
-              h(ProviderSettings, { rows, loading: state.loading, error: state.error, colorThresholds: state.data?.colorThresholds })) : null),
+              h(ProviderSettings, { rows, loading: state.loading, error: state.error, colorThresholds: state.data?.colorThresholds, navigationRef: quotaNavigationRef })) : null),
             h('div', { id: 'pq-panel-colors', role: 'tabpanel', 'aria-labelledby': 'pq-tab-colors', className: 'pq-tab-panel', hidden: tab !== 'colors', tabIndex: 0 }, tab === 'colors' ? h(QuotaSettings) : null));
         }
         function PopupSurface({ opened }) {

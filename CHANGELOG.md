@@ -2,6 +2,13 @@
 
 All notable changes are documented here. Release dates from 0.7.3 use Asia/Shanghai (UTC+08:00); earlier entries retain their recorded UTC dates.
 
+## Unreleased
+
+- Keep Quota+ tabs and provider-detail Back controls visible while scrolling. Keep the model editor’s **Save** and **Cancel** visible at the bottom when the viewport is tall enough.
+- When navigation inside Quota+ would discard an unsaved Models draft, show a single confirmation. Block that navigation while a write is in progress.
+- Put native Codex OAuth sign-in on the built-in `openai-codex` card under **Quota+ → Models → OpenAI**. Keep the organization billing Admin key in **Quota+ → Quotas → OpenAI**, separate from inference credentials.
+- Show reasoning levels per model, make confirmed choices editable, and keep wire mappings under Advanced. Restore inherited settings or write an isolated model override without replacing a default catalog.
+
 ## 0.8.0 — 2026-12-04
 
 - Supplement the existing Codex, Z.AI Coding CN and OpenAI model lists with compatible entries from the public pi-ai catalog when live discovery is unavailable. Use the existing model picker and save action; no routes, credential settings or protocol overrides are added. Successful live lists, including empty lists, remain authoritative.

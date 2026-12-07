@@ -15,10 +15,24 @@ const { placeQuotaPopup, quotaTone, codexCreditsPresentation, formatCodexCredits
 const viewport = { left: 0, top: 0, width: 1280, height: 800 };
 const rect = { left: 400, right: 700, top: 740, bottom: 768 };
 const normalize = value => JSON.parse(JSON.stringify(value));
-const managerStart = source.indexOf('function createProviderManager(context,');
-const managerEnd = source.indexOf('function providerGroupSummary(group)', managerStart);
-assert.ok(managerStart >= 0 && managerEnd > managerStart);
-const createProviderManager = vm.runInNewContext(`${pureBlock}\n${source.slice(managerStart, managerEnd)}\ncreateProviderManager`, { URL, AbortController });
+const { modelRouteCredentialPanel, billingRoutesForQuotaGroup, providerLeaveDecision, providerModelDraftRow, providerReasoningOverrideOperations } = vm.runInNewContext(`${pureBlock}\n({ modelRouteCredentialPanel, billingRoutesForQuotaGroup, providerLeaveDecision, providerModelDraftRow, providerReasoningOverrideOperations })`, { URL });
+// Named declarations mark these sections without depending on their parameter lists.
+function functionSection(start, end) {
+  const startIndex = source.search(new RegExp(`^\\s*function ${start}\\(`, 'm'));
+  assert.ok(startIndex >= 0, `missing start declaration: ${start}`);
+  const section = source.slice(startIndex);
+  const endIndex = section.search(new RegExp(`^\\s*function ${end}\\(`, 'm'));
+  assert.ok(endIndex > 0, `missing end declaration: ${end}`);
+  return section.slice(0, endIndex);
+}
+const managerService = functionSection('createProviderManager', 'providerGroupSummary');
+const createProviderManager = vm.runInNewContext(`${pureBlock}\n${managerService}\ncreateProviderManager`, { URL, AbortController });
+const page = functionSection('Page', 'PopupSurface');
+const quotaPage = functionSection('ProviderSettings', 'Page');
+const providerManager = functionSection('ProviderManager', 'ProviderKeyHelp');
+const editor = functionSection('ProviderManagerEditor', 'ProviderSettings');
+const adminPanel = functionSection('OpenAIExtraSettings', 'safeCodexOfficialLink');
+const codexPanel = functionSection('CodexAuthorizationPanel', 'createProviderManager');
 const getAtPath = (value, path) => path.reduce((current, key) => current == null ? undefined : current[key], value);
 function providerManagerContext(options = {}) {
   const {
@@ -27,13 +41,15 @@ function providerManagerContext(options = {}) {
     settingsSnapshot = { view: { writable: true, namespaces: [] } },
     settingsEnsure = async () => {},
     credentialsDescribe = async () => ({ ok: true, value: {} }),
+    settingsMutate = async () => ({ ok: true, value: {} }),
+    settingsAcceptView = () => {},
     settingsSchema = {},
   } = options;
   const resolve = value => typeof value === 'function' ? value() : value;
   const defaultRemote = {
     llm: { listProviders: () => resolve(registered), listConfigurableProviders: () => resolve(directory) },
     credentials: { describe: refs => credentialsDescribe(refs), set: async () => ({ ok: true }) },
-    settings: { mutate: async () => ({ ok: true, value: {} }) },
+    settings: { mutate: settingsMutate },
   };
   const remote = Object.hasOwn(options, 'remote') ? options.remote : defaultRemote;
   const defaultModules = {
@@ -63,7 +79,7 @@ function providerManagerContext(options = {}) {
   return {
     remote,
     reflect: { get: reflectGet },
-    configForms: { describe: () => ({ ensure: settingsEnsure, getSnapshot: () => resolve(settingsSnapshot) }) },
+    configForms: { describe: () => ({ ensure: settingsEnsure, getSnapshot: () => resolve(settingsSnapshot), acceptView: settingsAcceptView }) },
     settingsSchema: {
       getPath: getAtPath,
       rehydrate: value => value,
@@ -95,6 +111,32 @@ test('saved-state processing preserves the SDK hasPath receiver for saved and em
     assert.equal(manager.getSnapshot().status, 'ready');
     assert.equal(manager.getSnapshot().errorStage, null);
     assert.deepEqual(normalize(manager.getSnapshot().entries.map(row => row.savedConfiguration)), [true, false]);
+  } finally { manager.dispose(); }
+});
+
+test('a stock reasoning save forwards only a revisioned model leaf through Settings mutate', async () => {
+  const calls = [];
+  const view = { writable: true, namespaces: [{ ns: 'llm-pi-ai', revision: 8 }] };
+  let conflict = false;
+  const manager = createProviderManager(providerManagerContext({
+    settingsMutate: async (...args) => {
+      calls.push(args);
+      return conflict ? { ok: false, error: { code: 'settings/conflict' } } : { ok: true, value: view };
+    },
+    settingsAcceptView: accepted => calls.push(['acceptView', accepted]),
+    credentialsDescribe: () => assert.fail('a reasoning edit does not read or modify credentials'),
+  }));
+  try {
+    const row = { ...providerModelDraftRow({ id: 'gpt-model' }, 'draft-1'), reasoningMode: 'custom', reasoningEntries: { high: 'high' }, reasoningTouched: true };
+    const ops = providerReasoningOverrideOperations(['providers', 'openai'], [row], {}, {}, {});
+    const expected = ['llm-pi-ai', [{ op: 'set', path: ['providers', 'openai', 'modelOverrides', 'gpt-model', 'reasoningEfforts'], value: { high: 'high' } }], 7];
+    const written = await manager.writeSettings('llm-pi-ai', ops, 7);
+    assert.equal(written.kind, 'written');
+    assert.equal(written.view, view);
+    assert.deepEqual(normalize(calls), [expected, ['acceptView', view]]);
+    conflict = true;
+    assert.equal((await manager.writeSettings('llm-pi-ai', ops, 7)).kind, 'conflict');
+    assert.deepEqual(normalize(calls), [expected, ['acceptView', view], expected]);
   } finally { manager.dispose(); }
 });
 
@@ -370,14 +412,52 @@ test('outside click, focus, Escape and animation tracking all have paired dispos
 test('styling stays theme-token-only and UI never creates a second app or uses raw HTML', () => {
   const css = source.match(/const css = `([\s\S]*?)`;/)[1];
   const codexCss = source.match(/const codexCss = `([\s\S]*?)`;/)[1];
+  assert.match(css, /\.pq-page\s*\{[^}]*--pq-tab-height:\s*[\d.]+rem\s*[;}]/);
+  const geometryProperties = new Set(['height', 'inset-block-start', 'scroll-margin-block-start']);
   for (const stylesheet of [css, codexCss]) {
-    assert.equal(/#[a-f\d]{3,8}\b/i.test(stylesheet), false);
-    for (const match of stylesheet.matchAll(/var\((--[^,)]+)/g)) assert.ok(match[1].startsWith('--dsw-alias-'));
+    assert.doesNotMatch(stylesheet, /#[a-f\d]{3,8}\b|\b(?:rgba?|hsla?|hwb|oklch|oklab|lch|lab|color)\(/i);
+    for (const { 1: token, index } of stylesheet.matchAll(/var\(\s*(--[\w-]+)/g)) {
+      if (token.startsWith('--dsw-alias-')) continue;
+      const boundary = Math.max(stylesheet.lastIndexOf(';', index), stylesheet.lastIndexOf('{', index));
+      const property = stylesheet.slice(boundary + 1, index).split(':')[0].trim();
+      assert.ok(stylesheet === css && token === '--pq-tab-height' && geometryProperties.has(property), `${token} is not an allowed theme token for ${property}`);
+    }
   }
   assert.equal(source.includes('dangerouslySetInnerHTML'), false);
   assert.equal(source.includes('document.body'), false);
   assert.equal(source.includes('@deepseek-ai/dsh-client-ui-primitives'), false);
   assert.ok(source.includes("'aria-modal': false"));
+});
+
+test('sticky controls stack below the tabs and leave room for focused fields, including in short viewports', () => {
+  const css = source.match(/const css = `([\s\S]*?)`;/)[1];
+  const firstRule = selector => {
+    const start = css.indexOf(`${selector}{`);
+    assert.ok(start >= 0, `missing CSS rule for ${selector}`);
+    return css.slice(start, css.indexOf('}', start));
+  };
+  const tabs = firstRule('.pq-tabs');
+  const sectionBar = firstRule('.pq-sectionbar');
+  const footer = firstRule('.pq-manager-inline-editor .pq-manager-footer');
+  for (const rule of [tabs, sectionBar, footer]) {
+    assert.match(rule, /position\s*:\s*sticky\b/);
+    assert.match(rule, /background\s*:\s*var\(--dsw-alias-/);
+  }
+  assert.match(tabs, /inset-block-start\s*:\s*0\b/);
+  assert.match(tabs, /height\s*:\s*var\(--pq-tab-height\)/);
+  assert.match(tabs, /overflow-x\s*:\s*auto\b/);
+  assert.match(sectionBar, /inset-block-start\s*:\s*var\(--pq-tab-height\)/);
+  assert.match(footer, /inset-block-end\s*:\s*0\b/);
+  const zIndexes = [tabs, sectionBar, footer].map(rule => Number(rule.match(/z-index\s*:\s*(\d+)/)?.[1]));
+  assert.ok(zIndexes[0] > zIndexes[1] && zIndexes[1] > zIndexes[2], 'tabs appear above section controls, which appear above the form footer');
+  assert.match(css, /\.pq-page[^{}]*\.pq-manager-save-error\)\{[^}]*scroll-margin-block-start:[^;]*var\(--pq-tab-height\)[^;]*;\s*scroll-margin-block-end:/);
+  assert.match(css, /@media\s*\(max-height:[^)]+\)\s*\{\s*\.pq-manager-inline-editor \.pq-manager-footer\s*\{\s*position:\s*static/);
+  assert.match(page, /className: 'pq-tabs', role: 'tablist'/);
+  assert.match(providerManager, /className: 'pq-sectionbar'[^\n]*onClick: backToCompanies/);
+  assert.match(quotaPage, /className: 'pq-sectionbar'[^\n]*t\('providerSettingsBack'\)/);
+  const editorFooter = editor.split("className: 'pq-manager-actions pq-manager-footer'")[1].split('discoveryOpen ?')[0];
+  assert.match(editorFooter, /t\('providerManagerCancel'\)/);
+  assert.match(editorFooter, /t\(busy \? 'providerManagerSaving' : 'providerManagerSave'\)/);
 });
 
 test('bundle metadata gives a concise quota and model-management overview in both locales', () => {
@@ -461,7 +541,6 @@ test('client manifest requests Remote and configForms dependencies used by model
 });
 
 test('model, quota, and settings tabs are separate and accessible', () => {
-  const page = source.split('function Page()')[1].split('function PopupSurface')[0];
   assert.ok(source.includes("providerSettingsTab: '额度'"));
   assert.ok(source.includes("providerManagerTab: '模型'"));
   assert.ok(source.includes("empty: '尚未发现已配置的提供商。请在「模型」标签或官方「模型」设置中添加提供商。'"));
@@ -471,27 +550,177 @@ test('model, quota, and settings tabs are separate and accessible', () => {
   assert.ok(page.includes("React.useState('models')"));
   assert.ok(page.includes("const tabs = ['models', 'providers', 'colors']"));
   assert.ok(page.includes("const [modelsVisited, setModelsVisited] = React.useState(true)"));
-  assert.ok(page.includes("const selectTab = id => { if (id === 'models') setModelsVisited(true); setTab(id); }"));
-  assert.ok(page.includes("modelsVisited ? h(ProviderManager, { manager: providerManager }) : null"));
+  assert.match(page, /modelsVisited\s*\?\s*h\(ProviderManager,\s*\{[^}]*manager:\s*providerManager[^}]*navigationRef:\s*modelNavigationRef/);
   assert.ok(page.includes("role: 'tablist'"));
   assert.ok(page.includes("role: 'tab'"));
   assert.ok(page.includes("'aria-selected': tab === id"));
   assert.ok(page.includes("tabIndex: tab === id ? 0 : -1"));
   assert.ok(page.includes("id: 'pq-panel-models', role: 'tabpanel'"));
   assert.ok(page.indexOf("id: 'pq-panel-models'") < page.indexOf("id: 'pq-panel-providers'"), 'panel order follows the tab order');
-  assert.ok(page.includes("id: 'pq-panel-models', role: 'tabpanel'"));
-  assert.ok(page.includes("h(ProviderManager, { manager: providerManager })"));
+  assert.match(page, /'aria-controls': `pq-panel-\$\{id\}`/);
   assert.ok(page.includes("id: 'pq-panel-colors', role: 'tabpanel'"));
   assert.ok(page.includes("tab === 'colors' ? h(QuotaSettings) : null"));
-  assert.ok(page.includes("h(ProviderSettings, { rows, loading: state.loading, error: state.error, colorThresholds: state.data?.colorThresholds })"));
+  assert.match(page, /h\(ProviderSettings, \{[^}]*colorThresholds: state\.data\?\.colorThresholds, navigationRef: quotaNavigationRef/);
   assert.equal(page.includes("id: 'pq-panel-apiExtra'"), false);
   for (const key of ['ArrowLeft', 'ArrowRight', 'Home', 'End']) assert.ok(page.includes(`'${key}'`));
-  assert.ok(page.includes('tabRefs.current[target]?.focus()'));
+  assert.match(page, /if \(focus\) tabRefs\.current\[id\]\?\.focus\(\)/);
   assert.equal(source.includes("ctx.slots.inject('settings.plugins.tab'"), false);
 });
 
+test('navigation leaves clean drafts, requests confirmation for dirty drafts, and blocks pending writes first', () => {
+  const unexpectedDiscard = () => assert.fail('classification must never discard a draft');
+  const clean = Object.freeze({ dirty: false, busy: false, discard: unexpectedDiscard });
+  const dirty = Object.freeze({ dirty: true, busy: false, discard: unexpectedDiscard });
+  const posting = Object.freeze({ dirty: false, busy: true, discard: unexpectedDiscard });
+  for (const [states, expected] of [
+    [[], 'leave'], [[null, undefined, clean], 'leave'],
+    [[dirty, clean], 'confirm'], [[clean, dirty, dirty], 'confirm'],
+    [[posting], 'blocked'], [[dirty, posting], 'blocked'], [[posting, dirty], 'blocked'],
+  ]) assert.equal(providerLeaveDecision(Object.freeze(states)), expected);
+});
+
+const stockCredentialRoute = (provider, options = {}) => {
+  const { entry, ...overrides } = options;
+  return Object.freeze({
+    entry: Object.freeze({ provider, settingsNs: 'llm-pi-ai', declared: false, defaultBaseURL: 'https://api.openai.com/v1', ...entry }),
+    path: Object.freeze(['providers', provider]), profile: Object.freeze({}), configured: true, routeHostname: 'api.openai.com', ...overrides,
+  });
+};
+
+test('credential panels match exact stock namespace, provider and path, not brand, label or hostname alone', () => {
+  assert.equal(modelRouteCredentialPanel(stockCredentialRoute('openai')), null, 'billing belongs in Quotas');
+  assert.equal(modelRouteCredentialPanel(stockCredentialRoute('openai-codex', { configured: false, routeHostname: null })), 'codex', 'show Codex route guidance even when the Host must block sign-in');
+  for (const provider of ['openai', 'openai-codex']) {
+    for (const [name, options] of [
+      ['wrong namespace', { entry: { settingsNs: 'llm-other' } }],
+      ['declared route', { entry: { declared: true } }],
+      ['unknown declaration', { entry: { declared: undefined } }],
+      ['missing path', { path: undefined }],
+      ['whole namespace', { path: [] }],
+      ['cross-route path', { path: ['providers', 'other'] }],
+      ['wrong path root', { path: ['models', provider] }],
+      ['nested override', { path: ['providers', provider, 'models'] }],
+    ]) assert.equal(modelRouteCredentialPanel(stockCredentialRoute(provider, options)), null, `${provider}: ${name}`);
+  }
+  for (const provider of ['OPENAI', 'openai-relay', 'codex', 'custom-openai']) {
+    assert.equal(modelRouteCredentialPanel(stockCredentialRoute(provider, { entry: { displayName: 'OpenAI', active: true } })), null, provider);
+  }
+  assert.equal(modelRouteCredentialPanel(null), null);
+});
+
+test('Quota billing uses Host-classified OpenAI API rows, not Codex or relay rows', () => {
+  const routes = [
+    { id: 'openai', kind: 'openai' }, { id: 'openai-codex', kind: 'codex' },
+    { id: 'openai-relay', kind: 'unsupported' },
+  ];
+  assert.deepEqual(normalize(billingRoutesForQuotaGroup({ key: 'openai', routes })), [routes[0]]);
+  assert.deepEqual(normalize(billingRoutesForQuotaGroup({ key: 'other', routes })), []);
+  assert.deepEqual(normalize(billingRoutesForQuotaGroup({ key: 'openai', routes: routes.slice(1) })), []);
+});
+
+// Execute the guard's real closure with one explicit source token and recording callbacks.
+// No React hooks, DOM events, or profile operations are involved.
+const navigationGuard = providerManager.split('const requestNavigation =')[1].split('React.useLayoutEffect(')[0];
+const createGuard = vm.runInNewContext(`({ editorDraftRef, authDrafts, removingId, clearEditor, setNotice }) => {
+  let leaveRequest = null;
+  const setLeaveRequest = request => { leaveRequest = request; };
+  const requestNavigation = ${navigationGuard}
+  return { requestNavigation, pending: () => leaveRequest, clearPending: () => setLeaveRequest(null) };
+}`, { providerLeaveDecision });
+
+function guardFixture({ editor = null, admin = {}, codex = {}, removingId } = {}) {
+  const events = [];
+  const draft = (name, state) => ({ ...state, discard: () => events.push(`discard:${name}`) });
+  const guard = createGuard({ editorDraftRef: { current: editor }, removingId,
+    authDrafts: { current: new Map([['admin', draft('admin', admin)], ['codex', draft('codex', codex)]]) },
+    setNotice: notice => events.push(['notice', notice]), clearEditor: restoreFocus => events.push(['clearEditor', restoreFocus]),
+  });
+  return { ...guard, events, navigate: name => () => events.push(name) };
+}
+
+test('a pending navigation is unique; keeping edits runs nothing, and discard runs the original destination', () => {
+  const guard = guardFixture({ editor: { dirty: true }, admin: { dirty: true } });
+  const firstLauncher = Symbol('first launcher');
+  guard.requestNavigation(guard.navigate('first tab'), { leavingCompany: true, source: firstLauncher });
+  const first = guard.pending();
+  assert.equal(first.source, firstLauncher);
+  guard.requestNavigation(guard.navigate('second tab'), { leavingCompany: true, source: Symbol('second launcher') });
+  assert.equal(guard.pending(), first);
+  assert.deepEqual(guard.events, []);
+  guard.clearPending(); // Keep editing dismisses the dialog without calling commit.
+  assert.equal(guard.pending(), null);
+  assert.deepEqual(guard.events, []);
+  guard.requestNavigation(guard.navigate('first tab'), { leavingCompany: true, source: firstLauncher });
+  const accepted = guard.pending();
+  guard.clearPending();
+  accepted.commit();
+  assert.deepEqual(guard.events, ['discard:admin', 'discard:codex', ['notice', null], ['clearEditor', false], 'first tab']);
+});
+
+test('route actions only discard the relevant credential draft and an in-flight write never advances navigation', () => {
+  const launcher = Symbol('route button');
+  const guard = guardFixture({ admin: { dirty: true }, codex: { dirty: true } });
+  guard.requestNavigation(guard.navigate('switch editor'), { source: launcher });
+  assert.equal(guard.pending(), null, 'editing another route does not discard the credential drafts');
+  assert.deepEqual(guard.events, [['notice', null], ['clearEditor', false], 'switch editor']);
+  guard.requestNavigation(guard.navigate('remove Admin route'), { credentialId: 'admin', source: launcher });
+  assert.equal(guard.pending().source, launcher);
+  guard.pending().commit();
+  assert.ok(guard.events.includes('discard:admin'));
+  assert.ok(guard.events.includes('remove Admin route'));
+  assert.ok(!guard.events.includes('discard:codex'));
+  for (const options of [{ editor: { dirty: true, busy: true } }, { removingId: 'openai' }, { codex: { busy: true } }]) {
+    const busy = guardFixture(options);
+    busy.requestNavigation(busy.navigate('must not navigate'), { leavingCompany: true, source: launcher });
+    assert.equal(busy.pending(), null);
+    assert.deepEqual(busy.events, [['notice', 'providerLeaveBusy']]);
+  }
+});
+
+test('tabs, company buttons, route switching and editor cancel share a single guarded navigation path', () => {
+  const tabSelection = page.split('const selectTab =')[1].split('const tabKey =')[0];
+  assert.equal([...page.matchAll(/\bsetTab\(/g)].length, 1, 'only the guarded tab commit may change selection');
+  assert.match(tabSelection, /tab === 'models' \? modelNavigationRef\.current : tab === 'providers' \? quotaNavigationRef\.current/);
+  assert.match(tabSelection, /if \(guard\) guard\(commit,/);
+  assert.match(page, /onClick:[^\n]*selectTab\(id\b/);
+  assert.match(page, /selectTab\(target, true\b/);
+  assert.match(providerManager, /navigationRef\.current = leaveTab/);
+  assert.match(providerManager, /const leaveTab\b[^\n]*requestNavigation\([^\n]*leavingCompany: true/);
+  for (const [handler, boundary] of [['openCompany', 'backToCompanies'], ['backToCompanies', 'openCustom'], ['openRow', 'openCompany'], ['openCustom', 'confirmRemoval']]) {
+    const handlerSource = providerManager.split(`const ${handler} =`)[1].split(`const ${boundary} =`)[0];
+    assert.match(handlerSource, /requestNavigation\(/, handler);
+  }
+  assert.match(providerManager, /onBack:[^\n]*requestNavigation\([^\n]*restoreFocus: true/);
+  assert.match(providerManager, /requestNavigation\([^\n]*confirmRemoval\(row\)[^\n]*credentialId: credentialsPanel/);
+  assert.equal([...providerManager.matchAll(/h\(\s*ProviderLeaveDialog\b/g)].length, 1);
+  assert.equal([...quotaPage.matchAll(/h\(\s*ProviderLeaveDialog\b/g)].length, 1);
+  assert.match(providerManager, /onKeep:[^\n]*setLeaveRequest\(null\),/);
+  assert.match(providerManager, /onDiscard:[^\n]*leaveRequest\.commit\(\)/);
+  const leaveDialog = functionSection('ProviderLeaveDialog', 'ProviderDiscoveryDialog');
+  assert.match(leaveDialog, /dialog\.showModal\(\)/);
+  assert.match(leaveDialog, /onCancel:[^\n]*event\.preventDefault\(\)[^\n]*keep\(\)/);
+  assert.match(leaveDialog, /autoFocus: true[^\n]*t\('providerLeaveKeep'\)/);
+  assert.match(leaveDialog, /source\.focus\(\{ preventScroll: true \}\)/);
+});
+
+test('only the native Codex model card mounts OAuth; billing is a separate Quota panel', () => {
+  const routeCards = providerManager.split('const renderProviderEntry =')[1].split("return h('section', { className: 'pq-manager'")[0];
+  assert.match(routeCards, /const credentialsPanel = modelRouteCredentialPanel\(row\)/);
+  assert.match(routeCards, /credentialsPanel === 'codex' \? h\([^\n]*h\(CodexAuthorizationPanel, \{ active, drafts: authDrafts \}/);
+  assert.doesNotMatch(routeCards, /OpenAIExtraSettings/);
+  for (const component of ['OpenAIExtraSettings', 'CodexAuthorizationPanel']) {
+    assert.equal([...source.matchAll(new RegExp(`h\\(\\s*${component}\\b`, 'g'))].length, 1, `${component} must not mount in another view`);
+  }
+  assert.match(page, /h\(ProviderManager,\s*\{[^}]*active: tab === 'models'/);
+  for (const [panel, id] of [[adminPanel, 'admin'], [codexPanel, 'codex']]) {
+    assert.match(panel, new RegExp(`useCredentialDraftGuard\\(drafts, '${id}',`));
+    assert.match(panel, /React\.useEffect\(\(\) => \{\s*if \(!active\) return;/);
+    assert.match(panel, /document\.removeEventListener\('visibilitychange',/);
+  }
+});
+
 test('provider company mapping groups known routes into institution cells', () => {
-  const providers = source.split('function ProviderSettings({ rows, loading, error, colorThresholds })')[1].split('function Page()')[0];
+  const providers = quotaPage;
   assert.ok(source.includes("case 'openai': case 'codex': return 'openai'"));
   assert.ok(source.includes("case 'deepseek': case 'account': return 'deepseek'"));
   assert.ok(source.includes("case 'glm-cn': case 'glm-standard-cn': case 'zai-coding-plan': return 'glm'"));
@@ -504,11 +733,10 @@ test('provider company mapping groups known routes into institution cells', () =
 });
 
 test('provider management is an independent top-level tab with focus restoration', () => {
-  const settings = source.split('function ProviderSettings({ rows, loading, error, colorThresholds })')[1].split('function Page()')[0];
+  const settings = quotaPage;
   assert.equal(settings.includes('showManager'), false);
   assert.equal(settings.includes('ProviderManager'), false);
   assert.ok(settings.includes('previousSelectedKey.current !== selectedKey'));
-  const providerManager = source.split('function ProviderManager({ manager })')[1].split('function ProviderManagerEditor')[0];
   assert.ok(providerManager.includes('fallback?.isConnected ? fallback : headingRef.current'));
   assert.ok(providerManager.includes('React.useEffect(() => { void manager.load(); }, [manager])'));
   assert.ok(providerManager.includes('headingRef.current?.focus({ preventScroll: true })'));
@@ -524,7 +752,7 @@ test('provider management is an independent top-level tab with focus restoration
   assert.ok(providerManager.includes('errorDiagnostic ? h('));
   for (const stage of ['providers', 'directory', 'settings', 'processing']) assert.ok(providerManager.includes(`${stage}: 'providerManagerLoadStage${stage[0].toUpperCase()}${stage.slice(1)}'`));
   assert.ok(providerManager.includes('state.errorCode ?'));
-  assert.ok(providerManager.includes("state.remoteDiagnostics ? h('details'"));
+  assert.match(providerManager, /state\.remoteDiagnostics\s*\?\s*h\('details'/);
   assert.ok(providerManager.includes('diagnosticStatusKeys[field]?.[state.remoteDiagnostics[field]]'));
   assert.ok(providerManager.includes("h('summary', null, t('providerManagerDiagTitle'))"));
   assert.equal(providerManager.includes('t(state.remoteDiagnostics[field])'), false);
@@ -541,14 +769,12 @@ test('provider management is an independent top-level tab with focus restoration
   assert.equal(source.includes("t('providerManagerEditorBack')"), false);
   assert.ok(providerManager.includes("isEditing ? renderEditor() : null"));
   assert.ok(providerManager.includes('JSON.stringify([row.entry.settingsNs, row.entry.provider])'));
-  const page = source.split('function Page()')[1].split('function PopupSurface')[0];
   assert.ok(page.includes("id: 'pq-panel-models'"));
-  assert.ok(page.includes("h(ProviderManager, { manager: providerManager })"));
-  assert.equal(page.includes(', manager: providerManager })'), false);
+  assert.equal([...page.matchAll(/h\(ProviderManager,/g)].length, 1);
+  assert.doesNotMatch(quotaPage, /\bproviderManager\b/);
 });
 
 test('model management opens company cells before showing provider configurations', () => {
-  const providerManager = source.split('function ProviderManager({ manager })')[1].split('function ProviderManagerEditor')[0];
   assert.ok(source.includes('.pq-manager{max-width:980px;padding:0}'));
   assert.ok(providerManager.includes("const companyGroups = sortModelProviderCompanyGroups(groupModelProvidersByCompany(state.entries, t('companyUnclassified'), family => ctx.locale.resolveText(family.names), currentCompanyRules.companies)"));
   assert.equal(source.includes('CompanyDomainAliasEditor'), false);
@@ -589,7 +815,6 @@ test('model management opens company cells before showing provider configuration
 });
 
 test('company overview replaces rule diagnostics with accessible local search and keeps selection independent of filtering', () => {
-  const providerManager = source.split('function ProviderManager({ manager })')[1].split('function ProviderManagerEditor')[0];
   assert.equal(source.includes('分组规则与管理提示'), false);
   assert.equal(source.includes('Grouping and configuration details'), false);
   assert.equal(source.includes('pq-provider-grouping-details'), false);
@@ -610,7 +835,7 @@ test('company overview replaces rule diagnostics with accessible local search an
   assert.ok(providerManager.includes("t('providerManagerCompanySearchEmpty')"));
   assert.ok(providerManager.includes('...visibleCompanyGroups.map(group =>'));
   assert.ok(providerManager.includes('const selectedCompany = providerEditorCompany(companyGroups, selectedCompanyKey, target, formMode, editingCompanyRef.current)'));
-  const backToCompanies = providerManager.split('const backToCompanies = () => {')[1].split('const openCustom')[0];
+  const backToCompanies = providerManager.split('const backToCompanies =')[1].split('const openCustom =')[0];
   assert.equal(backToCompanies.includes('setCompanyQuery'), false, 'back keeps the overview query and editor draft lifecycle unchanged');
   const filterHelper = pureBlock.split('function filterModelProviderCompanyGroups(')[1];
   assert.equal(/\b(?:fetch|requestCompanyRules|manager\.load|readRouteHosts)\s*\(/.test(filterHelper), false);
@@ -738,7 +963,7 @@ test('curated company tiles use only explicit local brand marks', () => {
 });
 
 test('provider manager separates settings from credentials and preserves drafts on conflicts', () => {
-  const manager = source.split('function createProviderManager(context,')[1].split('function providerGroupSummary')[0];
+  const manager = managerService;
   assert.ok(manager.includes("readReflectedService('remote.llm')"));
   assert.ok(manager.includes("reflect.get('modules')"));
   assert.ok(manager.includes('listProviders.call(remoteLlm)'));
@@ -754,7 +979,6 @@ test('provider manager separates settings from credentials and preserves drafts 
   assert.ok(source.includes("ctx.inject(['remote.llm'], () => { void providerManager.retryAfterRemoteReady(); })"));
   assert.ok(!manager.includes('credentials.unset'));
 
-  const editor = source.split('function ProviderManagerEditor({ manager, target, mode, onBack, onSaved })')[1].split('function ProviderSettings')[0];
   assert.ok(editor.includes('apiKeyEnv: keyRef'));
   assert.ok(editor.includes("openedProfile.apiKeyEnv.trim().length ? openedProfile.apiKeyEnv : undefined"));
   assert.ok(editor.includes('React.useRef(Boolean(initialKeyRef))'));
@@ -800,7 +1024,6 @@ test('provider manager separates settings from credentials and preserves drafts 
 });
 
 test('provider editor follows official compact rows with primary auth and folded connection controls', () => {
-  const editor = source.split('function ProviderManagerEditor({ manager, target, mode, onBack, onSaved })')[1].split('function ProviderSettings')[0];
   assert.ok(editor.indexOf("className: 'pq-manager-form-section'") < editor.indexOf("className: 'pq-manager-connection'"));
   assert.ok(editor.indexOf("className: 'pq-manager-connection'") < editor.indexOf("className: 'pq-manager-model-section'"));
   assert.ok(editor.includes('open: connectionOpen'));
@@ -816,7 +1039,6 @@ test('provider editor follows official compact rows with primary auth and folded
 });
 
 test('model filtering retains original draft indexes and error actions reveal hidden advanced fields', () => {
-  const editor = source.split('function ProviderManagerEditor({ manager, target, mode, onBack, onSaved })')[1].split('function ProviderSettings')[0];
   assert.ok(editor.includes('visibleModelRows.map(({ row, index })'));
   const update = editor.split('function updateModel(index, values)')[1].split('function revealModel')[0];
   assert.ok(update.indexOf("setModelQuery('')") >= 0);
@@ -834,7 +1056,6 @@ test('model filtering retains original draft indexes and error actions reveal hi
 });
 
 test('inherited catalog previews cannot masquerade as the retained custom draft or leak UI keys into saves', () => {
-  const editor = source.split('function ProviderManagerEditor({ manager, target, mode, onBack, onSaved })')[1].split('function ProviderSettings')[0];
   assert.ok(editor.includes("schema.getPath(namespace.base, [...path, 'models'])"));
   assert.ok(editor.includes('useDefaultCatalog ? (inheritedSources ?? []).map'));
   assert.ok(editor.includes('providerModelDraftRow(model, `inherited-${index}`)'));
@@ -849,14 +1070,29 @@ test('inherited catalog previews cannot masquerade as the retained custom draft 
   assert.ok(editor.includes('manager.storeCredential(keyRef, typedKey)'));
 });
 
+test('reasoning uses exact-row evidence and the stock write path stays separate from structural catalog changes', () => {
+  assert.match(editor, /const metadataFor = id => reasoningModels\?\.get\(id\)/);
+  assert.match(editor, /const capabilityFor = row => !endpointChanged && !protocolChanged && !isNewCustom && row\.id === row\.source\.id/);
+  assert.match(editor, /providerReasoningIssue\(modelRows, capabilityFor, false, canRestore\)/);
+  assert.match(editor, /providerReasoningIssue\(nativeReasoningRows, nativeCapabilityFor, false, nativeCanRestore\)/);
+  assert.match(editor, /catalogRouteUnchanged && openedUsesNative && useDefaultCatalog && !catalogChoiceTouched/);
+  assert.match(editor, /schema\.nodeAtPath\(schemaRoot, \[\.\.\.overridesPath, row\.id, 'reasoningEfforts'\]\)/);
+  assert.match(editor, /if \(implicitReasoning && !shouldSetModels\) ops\.push\(\.\.\.nativeReasoningOps\)/);
+  assert.match(editor, /hasChanges = nativeReasoningPending \|\|/);
+  const stockPanel = editor.split("implicitReasoning ? h('details'")[1]?.split("modelNode !== undefined ? h('section'")[0];
+  assert.ok(stockPanel, 'editable stock reasoning is outside the disabled structural model fields');
+  assert.match(stockPanel, /h\(ProviderModelReasoning, \{ row, metadata: \{ \.\.\.model, inheritedLevels: inherited \}, capability, canRestore: nativeCanRestore\(row\), disabled: editorDisabled/);
+  assert.match(stockPanel, /next\.set\(model\.id,/);
+  assert.doesNotMatch(stockPanel, /\b(?:setModelRows|updateModel|customizeCatalog)\(/);
+});
+
 test('discovery search preserves explicit selection and only joins selected unadded models to the draft', () => {
-  const editor = source.split('function ProviderManagerEditor({ manager, target, mode, onBack, onSaved })')[1].split('function ProviderSettings')[0];
   assert.ok(editor.includes('filterProviderModelDraftRows(candidates, candidateQuery)'));
   assert.ok(editor.includes('visibleCandidates.map(({ row: model })'));
   assert.ok(editor.includes('selectedCandidates.has(model.id) && !addedModelIds.has(model.id)'));
   assert.ok(editor.includes('candidates.filter(model => selectedCandidates.has(model.id) && !currentIds.has(model.id))'));
   assert.ok(editor.includes('onChange: event => setCandidateQuery(event.target.value.slice(0, 200))'));
-  assert.ok(editor.includes('disabled: profileDisabled || discoveryBusy || retentionBusy || hasModelOverrides || selectedCandidateCount === 0'));
+  assert.match(editor, /disabled: [^\n]+hasModelOverrides[^\n]+nativeReasoningPending[^\n]+selectedCandidateCount === 0/);
   assert.ok(source.includes("providerManagerNativeAuthShort: '原生账户授权'"));
   assert.ok(source.includes("providerManagerNativeAuthShort: 'Native account authorization'"));
 });
@@ -1330,7 +1566,6 @@ test('a stale normal rules read cannot overwrite a newer manual refresh', async 
 });
 
 test('configuration removal never deletes credentials and explains adapter/credential retention', () => {
-  const providerManager = source.split('function ProviderManager({ manager })')[1].split('function ProviderManagerEditor')[0];
   const removal = providerManager.split('const confirmRemoval = async row => {')[1].split('const renderProviderEntry = row => {')[0];
   assert.ok(removal.includes("{ op: 'unset', path: row.path }"));
   assert.ok(!removal.includes('credential'));
@@ -1344,41 +1579,45 @@ test('configuration removal never deletes credentials and explains adapter/crede
   assert.equal(source.includes('providerManagerUiRemoveCredentialNote'), false);
 });
 
-test('provider settings use clickable organization cells with OpenAI details nested inside its cell', () => {
-  const page = source.split('function Page()')[1].split('function PopupSurface')[0];
-  const providers = source.split('function ProviderSettings({ rows, loading, error, colorThresholds })')[1].split('function Page()')[0];
-  const extra = source.split('function OpenAIExtraSettings({ routes })')[1].split('function ProviderSettings')[0];
-  assert.ok(page.includes("const tabs = ['models', 'providers', 'colors']"));
-  assert.ok(page.includes("h(ProviderSettings, { rows, loading: state.loading, error: state.error, colorThresholds: state.data?.colorThresholds })"));
-  assert.ok(providers.includes("const routes = rows.filter(row => providerCompany(row) === option.key)"));
-  assert.ok(providers.includes("option.key === 'other'"));
-  assert.ok(providers.includes("title: providerName(row), routes: [row]"));
-  assert.ok(providers.includes("React.useEffect(() => { if (previousSelectedKey.current !== selectedKey)"));
-  assert.ok(providers.includes("error ? null : h('p', { role: 'status', className: 'pq-muted' }, t(loading ? 'loading' : 'empty'))"));
-  assert.ok(providers.includes("ref: viewFocusRef"));
+test('Quota keeps route metrics read-only and hosts the OpenAI billing form only in its organization detail', () => {
+  assert.ok(quotaPage.includes("React.useEffect(() => { if (previousSelectedKey.current !== selectedKey)"));
+  assert.ok(quotaPage.includes("error ? null : h('p', { role: 'status', className: 'pq-muted' }, t(loading ? 'loading' : 'empty'))"));
+  assert.ok(quotaPage.includes('ref: viewFocusRef'));
   assert.ok(source.includes('.pq-page h3.pq-provider-detail-title{'));
-  assert.ok(providers.includes("className: 'pq-provider-cell'"));
-  assert.ok(providers.includes("onClick: () => setSelectedKey(group.key)"));
-  assert.ok(providers.includes("h(OpenAIExtraSettings, { routes: adminRoutes })"));
-  assert.ok(providers.indexOf("h('h4', { className: 'pq-provider-routes-title' }") < providers.indexOf("h(OpenAIExtraSettings, { routes: adminRoutes })"));
-  assert.ok(providers.includes("h(Row, { row, loading, compact: true, colorThresholds })"));
-  assert.ok(extra.includes("new URL('api/provider-quota-settings'"));
-  assert.ok(extra.includes("action: 'saveAdminKey', adminKey: secret"));
-  assert.ok(extra.includes("type: 'password'"));
-  assert.ok(extra.includes("setKeyDraft('')"));
-  assert.ok(extra.includes('const hasKeyInput = keyDraft.trim().length > 0'));
-  assert.ok(extra.includes('disabled: busy || !hasKeyInput'));
-  assert.ok(extra.includes('const secret = keyDraft.trim()'));
-  assert.equal(extra.includes('const valid = /^sk-admin-'), false);
-  assert.equal(extra.includes('localStorage'), false);
-  assert.equal(extra.includes('sessionStorage'), false);
-  assert.ok(extra.includes("const [keyDraft, setKeyDraft] = React.useState('')"));
-  assert.ok(!extra.includes("useState(data?.adminKey"));
+  assert.ok(quotaPage.includes("className: 'pq-provider-cell'"));
+  assert.ok(quotaPage.includes('onClick: () => setSelectedKey(group.key)'));
+  assert.ok(quotaPage.includes("h('h4', { className: 'pq-provider-routes-title' }"));
+  assert.ok(quotaPage.includes('h(Row, { row, loading, compact: true, colorThresholds })'));
+  assert.match(quotaPage, /const billingRoutes = billingRoutesForQuotaGroup\(selected\)/);
+  assert.match(quotaPage, /billingRoutes\.length \? h\(OpenAIExtraSettings, \{ routes: billingRoutes, active: true, drafts \}\)/);
+  assert.match(quotaPage, /t\('providerSettingsCodexMoved'\)/);
+  assert.match(quotaPage, /providerLeaveDecision\(\[draft\]\)/);
+  assert.match(quotaPage, /navigationRef\.current = requestNavigation/);
+  assert.match(page, /tab === 'providers' \? quotaNavigationRef\.current/);
+  const quotaPanel = page.split("id: 'pq-panel-providers'")[1].split("id: 'pq-panel-colors'")[0];
+  for (const section of [quotaPanel, quotaPage, functionSection('Row', 'QuotaSettings')]) {
+    assert.doesNotMatch(section, /CodexAuthorizationPanel|modelRouteCredentialPanel|h\(['"](?:form|input|textarea)['"]|saveAdminKey|provider-quota-codex-oauth|storeCredential|writeSettings/);
+  }
+});
+
+test('OpenAI Admin Key is explicitly submitted via the guarded local settings route', () => {
+  assert.ok(adminPanel.includes("new URL('api/provider-quota-settings', document.baseURI)"));
+  assert.ok(adminPanel.includes("method: payload ? 'POST' : 'GET'"));
+  assert.ok(adminPanel.includes("credentials: 'same-origin'"));
+  assert.ok(adminPanel.includes("redirect: 'error'"));
+  assert.ok(adminPanel.includes("'X-Quota-Settings-CSRF': csrfRef.current"));
+  assert.ok(adminPanel.includes("action: 'saveAdminKey', adminKey: secret"));
+  assert.ok(adminPanel.includes("type: 'password'"));
+  assert.ok(adminPanel.includes('const hasKeyInput = keyDraft.trim().length > 0'));
+  assert.ok(adminPanel.includes('disabled: busy || !hasKeyInput'));
+  assert.match(adminPanel, /onSubmit: event => \{[\s\S]*?event\.preventDefault\(\);[\s\S]*?const secret = keyDraft\.trim\(\);\s*setKeyDraft\(''\);/);
+  assert.ok(adminPanel.includes("const [keyDraft, setKeyDraft] = React.useState('')"));
+  assert.doesNotMatch(adminPanel, /localStorage|sessionStorage|useState\(data\?\.adminKey|const valid = \/\^sk-admin-/);
 });
 
 test('provider cells render bundled institution marks and a custom-provider fallback', () => {
   const icons = source.split('const PROVIDER_MARKS = Object.freeze({')[1].split('function ProviderIcon')[0];
-  const providers = source.split('function ProviderSettings({ rows, loading, error, colorThresholds })')[1].split('function Page()')[0];
+  const providers = quotaPage;
   for (const key of ['openai:', 'deepseek:', 'glm:', 'minimax:', 'opencode:']) assert.ok(icons.includes(key));
   assert.ok(providers.includes('h(ProviderIcon, { group })'));
   assert.ok(source.includes('function providerGroupSummary(group)'));
@@ -1390,7 +1629,7 @@ test('provider cells render bundled institution marks and a custom-provider fall
 });
 
 test('Admin Key status distinguishes checking, missing and configured states and links to key settings', () => {
-  const extra = source.split('function OpenAIExtraSettings({ routes })')[1].split('function Page()')[0];
+  const extra = adminPanel;
   assert.ok(extra.includes('data || busy ? h(\'p\''));
   assert.ok(extra.includes('pq-admin-key-configured'));
   assert.ok(extra.includes("adminKeyConfigured ? { 'data-tone': 'success' } : {}"));
@@ -1446,11 +1685,8 @@ test('OpenAI spend card selects today and complete UTC-day ranges with matching 
   assert.ok(costs.includes('historyStart = Math.max(0, historyEnd - 30 * dayMs)'));
 });
 
-test('OpenAI details conditionally embed the safe Codex authorization panel', () => {
-  const provider = source.split('function ProviderSettings({ rows, loading, error, colorThresholds })')[1].split('function Page()')[0];
-  const panel = source.split('function CodexAuthorizationPanel()')[1].split('function providerGroupSummary')[0];
-  assert.ok(provider.includes("selected.key === 'openai' ? selected.routes.filter(row => row.kind === 'codex') : []"));
-  assert.ok(provider.includes('codexRoutes.length ? h(CodexAuthorizationPanel) : null'));
+test('Codex authorization retains its CSRF-protected local routes and explicit action buttons', () => {
+  const panel = codexPanel;
   assert.ok(panel.includes("new URL(payload ? 'api/provider-quota-codex-oauth/action' : 'api/provider-quota-codex-oauth', document.baseURI)"));
   assert.ok(panel.includes("credentials: 'same-origin'"));
   assert.ok(panel.includes("'X-Quota-Codex-CSRF': current.csrf"));
@@ -1556,10 +1792,12 @@ test('Codex grant-state guidance remains fixed and never triggers login', () => 
   assert.equal(quotaTone({ status: 'codex-auth-required', metrics: [] }), 'idle');
   assert.equal(quotaTone({ status: 'codex-auth-expired', metrics: [] }), 'idle');
   assert.equal(source.includes('authorization.begin'), false);
-  const codexPanel = source.split('function CodexAuthorizationPanel()')[1].split('function providerGroupSummary')[0];
-  const mountEffect = codexPanel.split('React.useEffect(() => {')[1].split('}, []);')[0];
-  assert.ok(mountEffect.includes('request();'));
-  assert.equal(mountEffect.includes("action: 'start'"), false);
+  const mountEffect = codexPanel.split('React.useEffect(')[1].split('const data = state.data')[0];
+  assert.match(mountEffect, /if \(!active\) return;/);
+  assert.match(mountEffect, /request\(\);/);
+  assert.doesNotMatch(mountEffect, /action:\s*['"](?:start|cancel|respond)['"]/);
+  assert.match(mountEffect, /controller\?\.abort\(\)/);
+  assert.match(mountEffect, /document\.removeEventListener\('visibilitychange', visible\)/);
 });
 
 test('Z.AI Coding Plan is distinguished from Standard API billing rows', () => {

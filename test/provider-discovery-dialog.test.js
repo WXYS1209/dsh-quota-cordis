@@ -6,7 +6,7 @@ import vm from 'node:vm';
 const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
 const pure = source.split('// BEGIN PURE LAYOUT')[1].split('// END PURE LAYOUT')[0];
 const { selectVisibleProviderCandidates, dedupeDiscoveredModels } = vm.runInNewContext(`${pure}\n({selectVisibleProviderCandidates,dedupeDiscoveredModels})`, { URL });
-const editor = source.split('function ProviderManagerEditor({ manager, target, mode, onBack, onSaved })')[1].split('function ProviderSettings')[0];
+const editor = source.split('function ProviderManagerEditor(')[1].split('function ProviderSettings(')[0];
 const help = source.split('function ProviderKeyHelp(')[1].split('function ProviderDiscoveryDialog(')[0];
 const dialog = source.split('function ProviderDiscoveryDialog(')[1].split('function ProviderModelIcon(')[0];
 const discoverBody = editor.split('async function discover()')[1].split('async function appendSelectedCandidates()')[0];
@@ -149,7 +149,7 @@ test('discovery results exist only in the modal and confirmation remains additiv
   assert.equal(editor.includes("candidates.length ? h('div', { className: 'pq-manager-discovery'"), false);
   assert.ok(editor.includes('discoveryOpen ? h(ProviderDiscoveryDialog,'));
   assert.ok(editor.includes('onDismiss: closeDiscovery'));
-  assert.ok(editor.includes('if (profileDisabled || hasModelOverrides || discoveryBusy || retentionBusy || !discoveryOpen) return'));
+  assert.ok(editor.includes('if (profileDisabled || hasModelOverrides || nativeReasoningPending || discoveryBusy || retentionBusy || !discoveryOpen) return'));
   assert.ok(editor.includes('candidates.filter(model => selectedCandidates.has(model.id) && !currentIds.has(model.id))'));
   assert.ok(editor.includes('checked: alreadyAdded || selectedCandidates.has(model.id)'));
   assert.ok(editor.includes('disabled: alreadyAdded || profileDisabled || discoveryBusy'));

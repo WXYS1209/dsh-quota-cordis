@@ -13,6 +13,7 @@ import { loadModelCatalogGrouping } from './src/model-catalog-grouping.js';
 import { createGatewaySync, validateGatewaySyncConfig } from './src/gateway-sync.js';
 import { createGatewaySyncStorage } from './src/gateway-sync-storage.js';
 import { createCatalogInjector } from './src/pi-ai-catalog.js';
+import { createModelReasoningDirectory } from './src/model-reasoning-directory.js';
 import { createPiAiRefresh } from './src/pi-ai-refresh.js';
 import { ROUTE_ID } from './src/gateway-catalog.js';
 
@@ -160,6 +161,37 @@ export function apply(ctx, config = {}) {
   const catalogJson = (value, status = 200) => Response.json(value, {
     status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
   });
+  const readModelReasoning = createModelReasoningDirectory({
+    llm: ctx.llm, settings: ctx.settings, installation, runtimeVersion: resolveDshRuntimeVersion({ installation }),
+  });
+  let activeReasoningReads = 0;
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: '/api/provider-quota-model-reasoning', methods: ['GET'], requestBody: 'buffered',
+    async fetch(request) {
+      if (request.method !== 'GET') return catalogJson({ error: 'invalid-request' }, 405);
+      if (!sameOriginOAuthRequest(request)) return catalogJson({ error: 'forbidden' }, 403);
+      const params = new URL(request.url).searchParams;
+      const provider = params.get('provider');
+      if (params.size !== 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(provider ?? '')) return catalogJson({ error: 'invalid-request' }, 400);
+      if (activeReasoningReads >= 4) return catalogJson({ error: 'busy' }, 429);
+      activeReasoningReads++;
+      const signal = AbortSignal.any([request.signal, catalogLifetime.signal, AbortSignal.timeout(1500)]);
+      let stop;
+      // Count unfinished native calls even once their HTTP response times out.
+      const work = (async () => readModelReasoning(provider, signal))().finally(() => { activeReasoningReads--; });
+      try {
+        const deadline = new Promise((_, reject) => {
+          stop = () => reject(new Error('catalog-unavailable'));
+          if (signal.aborted) stop();
+          else signal.addEventListener('abort', stop, { once: true });
+        });
+        return catalogJson(await Promise.race([work, deadline]));
+      } catch (cause) {
+        if (cause?.code === 'unsupported') return catalogJson({ error: 'unsupported' }, 409);
+        return catalogJson({ error: 'catalog-unavailable' }, 503);
+      } finally { signal.removeEventListener('abort', stop); }
+    },
+  }));
   ctx.effect(() => ctx.connection.fetch.register({
     path: '/api/provider-quota-model-catalog', methods: ['GET'], requestBody: 'buffered',
     async fetch(request) {
