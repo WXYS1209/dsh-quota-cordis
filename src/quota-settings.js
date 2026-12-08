@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 export const DEFAULT_COLOR_THRESHOLDS = Object.freeze({ greenMin: 50, orangeMin: 25 });
+export const DEFAULT_DOCK_STYLE = 'text';
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 export function validateColorThresholds(value = DEFAULT_COLOR_THRESHOLDS) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail('invalid-thresholds');
@@ -38,25 +39,33 @@ export function validateCompanyDomainAliases(value = []) {
   });
 }
 
+export function validateDockStyle(value) {
+  if (value !== 'text' && value !== 'ring') fail('invalid-dock-style');
+  return value;
+}
+
 export class QuotaColorSettings {
-  constructor(value, persist) {
+  constructor(value, persist, dockStyle) {
     this.value = validateColorThresholds(value);
+    this.dockStyle = dockStyle === 'ring' ? 'ring' : DEFAULT_DOCK_STYLE;
     this.persist = persist;
     this.csrf = randomBytes(32).toString('base64url');
   }
   read() { return { colorThresholds: { ...this.value }, writable: typeof this.persist === 'function' }; }
-  browserRead() { return { ...this.read(), csrf: this.csrf }; }
+  browserRead() { return { ...this.read(), dockStyle: this.dockStyle, csrf: this.csrf }; }
   csrfMatches(value) {
     return typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value) && timingSafeEqual(Buffer.from(value), Buffer.from(this.csrf));
   }
-  async save(value) {
+  async save(value, dockStyle) {
     const validated = validateColorThresholds(value);
+    if (dockStyle !== undefined) validateDockStyle(dockStyle);
     if (typeof this.persist !== 'function') fail('settings-unavailable');
-    try { await this.persist(validated); }
+    try { await this.persist(validated, dockStyle); }
     catch (cause) {
       fail(typeof cause?.code === 'string' && /conflict/i.test(cause.code) ? 'settings-conflict' : 'save-failed');
     }
     this.value = validated;
+    if (dockStyle !== undefined) this.dockStyle = dockStyle;
     return { ...this.read(), saved: true };
   }
 }

@@ -31,6 +31,7 @@ const page = functionSection('Page', 'PopupSurface');
 const quotaPage = functionSection('ProviderSettings', 'Page');
 const providerManager = functionSection('ProviderManager', 'ProviderKeyHelp');
 const editor = functionSection('ProviderManagerEditor', 'ProviderSettings');
+const credentialDisclosure = functionSection('CredentialDisclosure', 'OpenAIExtraSettings');
 const adminPanel = functionSection('OpenAIExtraSettings', 'safeCodexOfficialLink');
 const codexPanel = functionSection('CodexAuthorizationPanel', 'createProviderManager');
 const getAtPath = (value, path) => path.reduce((current, key) => current == null ? undefined : current[key], value);
@@ -300,6 +301,49 @@ test('cash and spend remain neutral; invalid quota percentages do not invent a c
   assert.deepEqual(normalize(dockMetricItems([])), []);
 });
 
+test('only text mode shows percentage labels; ring mode preserves accessible values and monetary amounts', () => {
+  const from = source.indexOf('function DockQuotaRing(');
+  const dock = source.slice(from, source.indexOf("ctx.slots.inject('settings.section'", from));
+  const row = { id: 'codex', status: 'ok', metrics: [
+    { type: 'quota-window', label: 'weekly', usedPercent: 28 },
+    { type: 'quota-window', label: 'rolling', usedPercent: 100 },
+    { type: 'balance', amount: '3.00' },
+    { type: 'spend', amount: '15.00' },
+  ] };
+  let dockStyle;
+  const h = (type, props, ...children) => typeof type === 'function' ? type(props) : { type, props, children };
+  const render = vm.runInNewContext(dock + ';Dock', {
+    h, React: { Fragment: 'fragment', useSyncExternalStore: () => null, useRef: () => ({ current: null }), useEffect() {} },
+    useQuota: () => ({ dockStyle, data: { rows: [row], defaultProvider: row.id } }), popupSubscribe() {},
+    dockMetricItems, quotaTone, css: '', providerName: row => row.id, statusLabel: () => 'ok', percent: value => value,
+    money: metric => metric.amount, t: key => ({ left: '剩余', organizationShort: '组织总额', spendShort: '本月支出' })[key] ?? key,
+  });
+  const walk = function* (node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const child of node) yield* walk(child); return; }
+    yield node;
+    for (const child of node.children) yield* walk(child);
+  };
+  for (dockStyle of ['text', 'ring']) {
+    const nodes = [...walk(render({ useProjection() {} }))];
+    const trigger = nodes.find(n => n.props?.className === 'pq-trigger');
+    const metrics = nodes.filter(n => n.props?.className === 'pq-summary-item');
+    const visibleLabels = dockStyle === 'ring' ? ['weekly', 'rolling', '3.00'] : ['weekly 72%', 'rolling 0%', '3.00'];
+    visibleLabels.push('本月支出 15.00');
+    assert.deepEqual(metrics.map(n => n.children.at(-1)), visibleLabels);
+    assert.match(trigger.props['aria-label'], /weekly 剩余 72%/);
+    assert.match(trigger.props['aria-label'], /本月支出 15[.]00/);
+    assert.doesNotMatch(trigger.props['aria-label'], /组织总额/);
+    const rings = nodes.filter(n => n.props?.className === 'pq-dock-ring');
+    assert.equal(rings.length, dockStyle === 'ring' ? 2 : 0);
+    if (rings.length) {
+      assert.equal(rings[0].children[1].props.strokeDasharray, '72 100');
+      assert.equal(rings[0].props['aria-hidden'], true);
+      assert.equal(rings[1].children[1], null, 'zero remaining has only a track');
+    }
+  }
+});
+
 test('each dock item has its own color span and weekly naming is consistent', () => {
   const dock = source.split('function Dock(props)')[1].split("ctx.slots.inject('settings.section'")[0];
   assert.ok(dock.includes('segments.map((segment, index)'));
@@ -420,7 +464,9 @@ test('styling stays theme-token-only and UI never creates a second app or uses r
       if (token.startsWith('--dsw-alias-')) continue;
       const boundary = Math.max(stylesheet.lastIndexOf(';', index), stylesheet.lastIndexOf('{', index));
       const property = stylesheet.slice(boundary + 1, index).split(':')[0].trim();
-      assert.ok(stylesheet === css && token === '--pq-tab-height' && geometryProperties.has(property), `${token} is not an allowed theme token for ${property}`);
+      const themeDerivedSurface = token === '--pq-editor-surface' && property === 'background';
+      const localGeometry = token === '--pq-tab-height' && geometryProperties.has(property);
+      assert.ok(stylesheet === css && (themeDerivedSurface || localGeometry), `${token} is not an allowed theme token for ${property}`);
     }
   }
   assert.equal(source.includes('dangerouslySetInnerHTML'), false);
@@ -441,7 +487,7 @@ test('sticky controls stack below the tabs and leave room for focused fields, in
   const footer = firstRule('.pq-manager-inline-editor .pq-manager-footer');
   for (const rule of [tabs, sectionBar, footer]) {
     assert.match(rule, /position\s*:\s*sticky\b/);
-    assert.match(rule, /background\s*:\s*var\(--dsw-alias-/);
+    assert.match(rule, rule === footer ? /background\s*:\s*var\(--pq-editor-surface,\s*var\(--dsw-alias-/ : /background\s*:\s*var\(--dsw-alias-/);
   }
   assert.match(tabs, /inset-block-start\s*:\s*0\b/);
   assert.match(tabs, /height\s*:\s*var\(--pq-tab-height\)/);
@@ -454,7 +500,7 @@ test('sticky controls stack below the tabs and leave room for focused fields, in
   assert.match(css, /@media\s*\(max-height:[^)]+\)\s*\{\s*\.pq-manager-inline-editor \.pq-manager-footer\s*\{\s*position:\s*static/);
   assert.match(page, /className: 'pq-tabs', role: 'tablist'/);
   assert.match(providerManager, /className: 'pq-sectionbar'[^\n]*onClick: backToCompanies/);
-  assert.match(quotaPage, /className: 'pq-sectionbar'[^\n]*t\('providerSettingsBack'\)/);
+  assert.match(quotaPage, /const toolbar = h\('div', \{ className: 'pq-sectionbar' \},\s*selected \? [^\n]*t\('providerSettingsBack'\)/);
   const editorFooter = editor.split("className: 'pq-manager-actions pq-manager-footer'")[1].split('discoveryOpen ?')[0];
   assert.match(editorFooter, /t\('providerManagerCancel'\)/);
   assert.match(editorFooter, /t\(busy \? 'providerManagerSaving' : 'providerManagerSave'\)/);
@@ -516,13 +562,18 @@ test('custom subscription thresholds never recolor cash or spending metrics', ()
 test('quota page color settings use explicit save and verified readback; defaults only edit draft', () => {
   const settings = source.split('function QuotaSettings()')[1].split('function Page()')[0];
   assert.equal(source.includes("name: 'settings.plugins.tab', id: 'local-provider-quota-settings'"), false);
-  assert.ok(source.includes("settingsTitle: '订阅颜色阈值'"));
+  assert.ok(source.includes("settingsTitle: '额度显示设置'"));
   assert.ok(settings.includes("new URL('api/provider-quota-settings', document.baseURI)"));
   assert.ok(settings.includes("'X-Quota-Settings-CSRF': csrfRef.current"));
   assert.ok(settings.includes("method: payload ? 'POST' : 'GET'"));
   assert.ok(settings.includes("written.saved !== true"));
   assert.ok(settings.includes('confirmed = await fetchSettings()'));
   assert.ok(settings.includes('confirmed.colorThresholds.greenMin !== candidate.greenMin'));
+  assert.ok(settings.includes("action: 'saveDisplaySettings', greenMin, orangeMin, dockStyle"));
+  assert.ok(settings.includes('confirmed.dockStyle !== dockStyle'));
+  assert.ok(settings.includes("h('option', { value: 'text' }, t('dockStyleText')), h('option', { value: 'ring' }, t('dockStyleRing'))"));
+  assert.ok(source.includes('requestedDockStyleRevision === dockStyleRevision'));
+  assert.ok(settings.includes('dockStyleRevision++'));
   assert.ok(settings.includes("setNotice(candidate ? 'saved' : null)"));
   const defaults = settings.split("String(DEFAULT_COLOR_THRESHOLDS.greenMin)")[1].split("t('defaults')")[0];
   assert.equal(defaults.includes('run('), false);
@@ -703,10 +754,10 @@ test('tabs, company buttons, route switching and editor cancel share a single gu
   assert.match(leaveDialog, /source\.focus\(\{ preventScroll: true \}\)/);
 });
 
-test('only the native Codex model card mounts OAuth; billing is a separate Quota panel', () => {
+test('only the native Codex model card offers an OAuth disclosure', () => {
   const routeCards = providerManager.split('const renderProviderEntry =')[1].split("return h('section', { className: 'pq-manager'")[0];
   assert.match(routeCards, /const credentialsPanel = modelRouteCredentialPanel\(row\)/);
-  assert.match(routeCards, /credentialsPanel === 'codex' \? h\([^\n]*h\(CodexAuthorizationPanel, \{ active, drafts: authDrafts \}/);
+  assert.match(routeCards, /credentialsPanel === 'codex' \? h\(CredentialDisclosure, \{ title: codexT\('title'\) \}, h\(CodexAuthorizationPanel, \{ active, drafts: authDrafts \}/);
   assert.doesNotMatch(routeCards, /OpenAIExtraSettings/);
   for (const component of ['OpenAIExtraSettings', 'CodexAuthorizationPanel']) {
     assert.equal([...source.matchAll(new RegExp(`h\\(\\s*${component}\\b`, 'g'))].length, 1, `${component} must not mount in another view`);
@@ -717,6 +768,35 @@ test('only the native Codex model card mounts OAuth; billing is a separate Quota
     assert.match(panel, /React\.useEffect\(\(\) => \{\s*if \(!active\) return;/);
     assert.match(panel, /document\.removeEventListener\('visibilitychange',/);
   }
+});
+
+test('credential disclosures mount only on their first open and keep their form on collapse', () => {
+  let hasOpened = false;
+  const render = vm.runInNewContext(credentialDisclosure + ';CredentialDisclosure', {
+    React: { useState: () => [hasOpened, value => { hasOpened = value; }] },
+    h: (type, props, ...children) => ({ type, props, children }),
+  });
+  const form = { type: 'credential-form' };
+  const props = { title: 'Credential title', children: form };
+  const initial = render(props);
+  assert.equal(initial.type, 'details');
+  assert.equal(initial.children[0].type, 'summary');
+  assert.equal(initial.props.open, undefined);
+  assert.equal(initial.children[1], null);
+  const outer = { open: true };
+  initial.props.onToggle({ target: { open: true }, currentTarget: outer });
+  assert.equal(render(props).children[1], null, 'a nested details event does not mount the form');
+  initial.props.onToggle({ target: outer, currentTarget: outer });
+  const opened = render(props);
+  assert.equal(opened.children[1].children[0], form);
+  outer.open = false;
+  opened.props.onToggle({ target: outer, currentTarget: outer });
+  assert.equal(render(props).children[1].children[0], form, 'collapse retains the form and draft');
+});
+
+test('inline model editor and its sticky footer share the themed inset background', () => {
+  assert.match(source, /\.pq-manager-editor\.pq-manager-inline-editor\{[^}]*--pq-editor-surface:color-mix\(in srgb,var\(--dsw-alias-bg-layer-2\) 95%,var\(--dsw-alias-label-primary\) 5%\)[^}]*padding:[^}]*border-radius:12px[^}]*background:var\(--pq-editor-surface/);
+  assert.match(source, /\.pq-manager-inline-editor \.pq-manager-footer\{[^}]*background:var\(--pq-editor-surface/);
 });
 
 test('provider company mapping groups known routes into institution cells', () => {
@@ -1578,17 +1658,22 @@ test('configuration removal never deletes credentials and explains adapter/crede
   assert.equal(source.includes('providerManagerUiRemoveCredentialNote'), false);
 });
 
-test('Quota keeps route metrics read-only and hosts the OpenAI billing form only in its organization detail', () => {
+test('Quota keeps route details read-only and embeds one billing disclosure in the OpenAI cell', () => {
   assert.ok(quotaPage.includes("React.useEffect(() => { if (previousSelectedKey.current !== selectedKey)"));
   assert.ok(quotaPage.includes("error ? null : h('p', { role: 'status', className: 'pq-muted' }, t(loading ? 'loading' : 'empty'))"));
   assert.ok(quotaPage.includes('ref: viewFocusRef'));
   assert.ok(source.includes('.pq-page h3.pq-provider-detail-title{'));
   assert.ok(quotaPage.includes("className: 'pq-provider-cell'"));
-  assert.ok(quotaPage.includes('onClick: () => setSelectedKey(group.key)'));
+  assert.ok(quotaPage.includes('onClick: event => requestNavigation(() => setSelectedKey(group.key), event.currentTarget)'));
   assert.ok(quotaPage.includes("h('h4', { className: 'pq-provider-routes-title' }"));
   assert.ok(quotaPage.includes('h(Row, { row, loading, compact: true, colorThresholds })'));
-  assert.match(quotaPage, /const billingRoutes = billingRoutesForQuotaGroup\(selected\)/);
-  assert.match(quotaPage, /billingRoutes\.length \? h\(OpenAIExtraSettings, \{ routes: billingRoutes, active: true, drafts \}\)/);
+  const [detail, cells] = quotaPage.split('const renderCell = group => {');
+  assert.doesNotMatch(detail, /OpenAIExtraSettings/);
+  assert.match(cells, /const billingRoutes = billingRoutesForQuotaGroup\(group\)/);
+  assert.match(cells, /if \(!billingRoutes\.length\) return cell;/);
+  assert.match(cells, /return h\('article', \{[^\n]*'pq-provider-cell-shell'[^\n]*\}, cell,\s*h\(CredentialDisclosure, \{ title: t\('adminTitle'\) \}, h\(OpenAIExtraSettings, \{ routes: billingRoutes, active: true, drafts \}\)\)\)/);
+  assert.match(cells, /groups\.map\(renderCell\)/);
+  assert.match(cells, /leaveDialog\);/);
   assert.match(quotaPage, /t\('providerSettingsCodexMoved'\)/);
   assert.match(quotaPage, /providerLeaveDecision\(\[draft\]\)/);
   assert.match(quotaPage, /navigationRef\.current = requestNavigation/);
@@ -1597,6 +1682,16 @@ test('Quota keeps route metrics read-only and hosts the OpenAI billing form only
   for (const section of [quotaPanel, quotaPage, functionSection('Row', 'QuotaSettings')]) {
     assert.doesNotMatch(section, /CodexAuthorizationPanel|modelRouteCredentialPanel|h\(['"](?:form|input|textarea)['"]|saveAdminKey|provider-quota-codex-oauth|storeCredential|writeSettings/);
   }
+});
+
+test('quota refresh shares the model toolbar layout and is absent from the global header', () => {
+  const toolbar = quotaPage.split('const toolbar =')[1].split('const serviceNotice =')[0];
+  assert.match(toolbar, /className: 'pq-manager-heading'/);
+  assert.match(toolbar, /className: 'pq-manager-heading-actions'/);
+  assert.match(toolbar, /disabled: loading, onClick: \(\) => load\(true\)[^\n]*t\(loading \? 'loading' : 'refresh'\)/);
+  assert.equal([...quotaPage.matchAll(/className: 'pq-provider-settings' \}, toolbar, serviceNotice/g)].length, 2);
+  const globalHeader = page.split("h('header', { className: 'pq-top' }")[1].split("className: 'pq-tabs'")[0];
+  assert.doesNotMatch(globalHeader, /load\(true\)|'refresh'|state\.loading/);
 });
 
 test('OpenAI Admin Key is explicitly submitted via the guarded local settings route', () => {

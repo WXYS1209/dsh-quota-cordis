@@ -2,7 +2,7 @@ import { QuotaManager } from './src/manager.js';
 import { CodexOAuthController } from './src/codex-oauth.js';
 import { resolveDshRuntimeVersion, resolveHostDshInstallation } from './src/version.js';
 import { describeOpenAIAdminKey, resolveOpenAIAdminKey } from './src/openai-admin.js';
-import { CompanyDomainAliasSettings, QuotaColorSettings } from './src/quota-settings.js';
+import { CompanyDomainAliasSettings, QuotaColorSettings, validateDockStyle } from './src/quota-settings.js';
 import { readProviderRouteHosts, nativeDeepSeekEndpointEnvironment } from './src/route-hosts.js';
 import { CompanyRulesManager } from './src/company-rules.js';
 import { createCompanyRulesCache } from './src/company-rules-storage.js';
@@ -77,9 +77,9 @@ function sameOriginOAuthRequest(request) {
 export function apply(ctx, config = {}) {
   const editor = ctx.get('configEditor');
   const entry = ctx.fiber?.entry;
-  const colors = new QuotaColorSettings(config.colorThresholds, editor && entry ? async colorThresholds => {
-    await editor.edit(entry, current => ({ ...current, colorThresholds }));
-  } : undefined);
+  const colors = new QuotaColorSettings(config.colorThresholds, editor && entry ? async (colorThresholds, dockStyle) => {
+    await editor.edit(entry, current => ({ ...current, colorThresholds, ...(dockStyle === undefined ? {} : { dockStyle }) }));
+  } : undefined, config.dockStyle);
   const domainAliases = new CompanyDomainAliasSettings(config.domainAliases, editor && entry ? async value => {
     await editor.edit(entry, current => ({ ...current, domainAliases: value }));
   } : undefined);
@@ -429,6 +429,11 @@ export function apply(ctx, config = {}) {
         if (request.method === 'GET') return Response.json(await settingsSnapshot(), { headers });
         if (!colors.csrfMatches(request.headers.get('X-Quota-Settings-CSRF')) || !/^application\/json(?:\s*;|$)/i.test(request.headers.get('Content-Type') ?? '')) return Response.json({ error: 'forbidden' }, { status: 403, headers });
         const raw = await readSettingsPayload(request);
+        if (raw.action === 'saveDisplaySettings') {
+          if (Object.keys(raw).some(key => !['action', 'greenMin', 'orangeMin', 'dockStyle'].includes(key))) throw Object.assign(new Error('invalid-request'), { code: 'invalid-request' });
+          await colors.save({ greenMin: raw.greenMin, orangeMin: raw.orangeMin }, validateDockStyle(raw.dockStyle));
+          return Response.json({ ...(await settingsSnapshot()), saved: true, savedItem: 'displaySettings' }, { headers });
+        }
         if (raw.action === 'saveDomainAliases') {
           if (!Object.hasOwn(raw, 'domainAliases') || Object.keys(raw).some(key => !['action', 'domainAliases'].includes(key))) throw Object.assign(new Error('invalid-domain-aliases'), { code: 'invalid-domain-aliases' });
           await domainAliases.save(raw.domainAliases);
@@ -445,9 +450,9 @@ export function apply(ctx, config = {}) {
         await colorOperation({ action: 'set', ...value });
         return Response.json({ ...(await settingsSnapshot()), saved: true, savedItem: 'colorThresholds' }, { headers });
       } catch (cause) {
-        const allowed = ['invalid-thresholds', 'invalid-domain-aliases', 'invalid-admin-key', 'admin-credential-error', 'invalid-request', 'settings-unavailable', 'settings-conflict', 'save-failed'];
+        const allowed = ['invalid-thresholds', 'invalid-dock-style', 'invalid-domain-aliases', 'invalid-admin-key', 'admin-credential-error', 'invalid-request', 'settings-unavailable', 'settings-conflict', 'save-failed'];
         const code = allowed.includes(cause?.code) ? cause.code : 'save-failed';
-        return Response.json({ error: code }, { status: ['invalid-thresholds', 'invalid-domain-aliases', 'invalid-admin-key', 'invalid-request'].includes(code) ? 400 : code === 'settings-conflict' ? 409 : 503, headers });
+        return Response.json({ error: code }, { status: ['invalid-thresholds', 'invalid-dock-style', 'invalid-domain-aliases', 'invalid-admin-key', 'invalid-request'].includes(code) ? 400 : code === 'settings-conflict' ? 409 : 503, headers });
       }
     },
   }));
@@ -479,7 +484,7 @@ export function apply(ctx, config = {}) {
       if (request.method === 'POST' && Number(request.headers.get('content-length') || 0) > 1024) return new Response(null, { status: 413 });
       try {
         const result = await operation({ refresh: request.method === 'POST', provider: url.searchParams.get('provider') || undefined });
-        return Response.json(result, { headers: { 'Cache-Control': 'no-store' } });
+        return Response.json({ ...result, dockStyle: colors.dockStyle }, { headers: { 'Cache-Control': 'no-store' } });
       } catch {
         return Response.json({ error: 'quota-service-unavailable' }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
       }

@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { DEFAULT_COLOR_THRESHOLDS, validateColorThresholds, validateCompanyDomainAliases, QuotaColorSettings, CompanyDomainAliasSettings } from '../src/quota-settings.js';
 import { apply } from '../index.js';
 
-function fixture() {
-  const state = { config: { unrelated: { keep: true } }, saves: 0, error: null, adminKey: undefined, legacyAdminKey: undefined };
+function fixture(config = { unrelated: { keep: true } }) {
+  const state = { config, saves: 0, error: null, adminKey: undefined, legacyAdminKey: undefined };
   const entry = { id: 'fake-owned-entry' };
   const effects = [], routes = new Map(), tools = new Map();
   const editor = { async edit(target, change) {
@@ -109,6 +109,41 @@ test('settings page and agent share threshold validation and successful persiste
   assert.deepEqual(await invalid.json(), { error: 'invalid-thresholds' });
   assert.deepEqual(await h.tool.execute({ action: 'set', greenMin: 10, orangeMin: 20 }), { ok: false, error: 'invalid-thresholds' });
   assert.equal(h.state.saves, 1);
+}));
+
+test('composer dock style defaults to text and persists with thresholds without changing unrelated settings', async () => using(async h => {
+  const { csrf, dockStyle } = await h.browser();
+  assert.equal(dockStyle, 'text');
+  const response = await h.post({ action: 'saveDisplaySettings', greenMin: 75, orangeMin: 30, dockStyle: 'ring' }, csrf);
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).savedItem, 'displaySettings');
+  assert.equal(h.state.saves, 1);
+  assert.deepEqual(h.state.config, { unrelated: { keep: true }, colorThresholds: { greenMin: 75, orangeMin: 30 }, dockStyle: 'ring' });
+  assert.equal((await h.browser()).dockStyle, 'ring');
+  const quota = await h.routes.get('/api/provider-quota').fetch(new Request('http://localhost/api/provider-quota'));
+  assert.equal((await quota.json()).dockStyle, 'ring');
+  const reused = fixture(h.state.config);
+  try { assert.equal((await reused.browser()).dockStyle, 'ring'); } finally { await reused.close(); }
+  const legacyWrite = await h.post({ greenMin: 80, orangeMin: 20 }, csrf);
+  assert.equal(legacyWrite.status, 200);
+  assert.equal(h.state.config.dockStyle, 'ring');
+  assert.equal((await h.browser()).dockStyle, 'ring');
+}));
+
+test('invalid, forged, or conflicting display settings never change the active composer style', async () => using(async h => {
+  const { csrf } = await h.browser();
+  const candidate = { action: 'saveDisplaySettings', greenMin: 75, orangeMin: 30, dockStyle: 'ring' };
+  assert.equal((await h.post(candidate)).status, 403);
+  for (const dockStyle of [null, undefined, 'other']) {
+    const invalid = await h.post({ ...candidate, dockStyle }, csrf);
+    assert.equal(invalid.status, 400);
+    assert.deepEqual(await invalid.json(), { error: 'invalid-dock-style' });
+  }
+  assert.equal((await h.post({ ...candidate, unknown: true }, csrf)).status, 400);
+  h.state.error = Object.assign(new Error('config changed'), { code: 'CONFIG_CONFLICT' });
+  assert.equal((await h.post(candidate, csrf)).status, 409);
+  assert.equal((await h.browser()).dockStyle, 'text');
+  assert.equal(h.state.saves, 0);
 }));
 
 test('domain alias settings persist through configEditor, survive reread, and merge with color settings', async () => using(async h => {

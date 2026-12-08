@@ -6,7 +6,9 @@ All notable changes are documented here. Release dates from 0.7.3 use Asia/Shang
 
 - Keep Quota+ tabs and provider-detail Back controls visible while scrolling. Keep the model editor’s **Save** and **Cancel** visible at the bottom when the viewport is tall enough.
 - When navigation inside Quota+ would discard an unsaved Models draft, show a single confirmation. Block that navigation while a write is in progress.
-- Put native Codex OAuth sign-in on the built-in `openai-codex` card under **Quota+ → Models → OpenAI**. Keep the organization billing Admin key in **Quota+ → Quotas → OpenAI**, separate from inference credentials.
+- Put native Codex OAuth on the built-in `openai-codex` model card and the organization billing Admin key inside the OpenAI quota cell. Both sections are collapsed by default and keep drafts when collapsed.
+- Give inline model editors a distinct rounded background that follows the current theme. Place the Quotas refresh button in its tab toolbar, aligned with the Models actions.
+- Add a saved text/ring preference for the composer quota summary. Show numeric percentages only in text mode without a visible “remaining” label; ring mode uses an arc with no numeric percentage. Keep balances and spend as amounts, without the organization label in the compact OpenAI summary.
 - Show reasoning levels per model, make confirmed choices editable, and keep wire mappings under Advanced. Restore inherited settings or write an isolated model override without replacing a default catalog.
 - Let users declare levels when adding an out-of-catalog model on supported reasoning-effort transports, without assuming what the model supports or offering Off.
 - On supported Desktop installs, fill missing reasoning levels for known new models on stock Codex, OpenAI, Anthropic and xAI routes in the same save. Keep installed catalog inheritance and manual settings first; never add Off or Ultra.
