@@ -2,25 +2,12 @@
 
 All notable changes are documented here. Release dates from 0.7.3 use Asia/Shanghai (UTC+08:00); earlier entries retain their recorded UTC dates.
 
-## Unreleased
+## 0.8.0 — 2026-12-08
 
-- Keep Quota+ tabs and provider-detail Back controls visible while scrolling. Keep the model editor’s **Save** and **Cancel** visible at the bottom when the viewport is tall enough.
-- When navigation inside Quota+ would discard an unsaved Models draft, show a single confirmation. Block that navigation while a write is in progress.
-- Put native Codex OAuth on the built-in `openai-codex` model card and the organization billing Admin key inside the OpenAI quota cell. Both sections are collapsed by default and keep drafts when collapsed.
-- Give inline model editors a distinct rounded background that follows the current theme. Place the Quotas refresh button in its tab toolbar, aligned with the Models actions.
-- Add a saved text/ring preference for the composer quota summary. Show numeric percentages only in text mode without a visible “remaining” label; ring mode uses an arc with no numeric percentage. Keep balances and spend as amounts, without the organization label in the compact OpenAI summary.
-- Show reasoning levels per model, make confirmed choices editable, and keep wire mappings under Advanced. Restore inherited settings or write an isolated model override without replacing a default catalog.
-- Let users declare levels when adding an out-of-catalog model on supported reasoning-effort transports, without assuming what the model supports or offering Off.
-- On supported Desktop installs, fill missing reasoning levels for known new models on stock Codex, OpenAI, Anthropic and xAI routes in the same save. Keep installed catalog inheritance and manual settings first; never add Off or Ultra.
-- Let users check or uncheck models directly in discovery, including inherited defaults. Keep current models selected unless explicitly unchecked, and apply changes to the draft before saving.
-
-## 0.8.0 — 2026-12-04
-
-- Supplement the existing Codex, Z.AI Coding CN and OpenAI model lists with compatible entries from the public pi-ai catalog when live discovery is unavailable. Use the existing model picker and save action; no routes, credential settings or protocol overrides are added. Successful live lists, including empty lists, remain authoritative.
-- Add **OpenCode Go model sync** for the existing stock `opencode-go` route. Persist compatible metadata before editing a model shortlist; verify exact IDs without resolving credentials, and roll back only unchanged sync-owned edits on a definite model miss. Skip repointed routes and keep default lists implicit. On the verified Desktop runtime, restore cached entries offline and refresh only the native pi-ai adapter when needed.
-- Preserve the installed model list when first adding explicit selections to a stock route. Refuse to replace an unknown baseline or overwrite model overrides. Keep known-model saves local, prepare only missing IDs, and retry an exact catalog refusal at most once.
-- Verify newly saved stock OpenCode Go models against the native conversation catalog. Recover already-saved supplemental models whose native adapter snapshot is stale without rewriting their shortlist. Use DSH-valid storage unit names so the installed JSON backend can persist and reopen catalog metadata, and retry a Go cache open that failed before storage activation.
-- Keep built-in discovery available when the optional supplement times out. Fix the Desktop bridge's credential-free catalog bootstrap by separating the buffered read from streaming actions. Keep the verified stock OpenCode Go route grouped during a missing-model diagnostic without treating that hint as a usable endpoint. Show actionable save failures beside the footer without displaying raw Host errors.
+- **Model discovery:** Select or deselect models directly. Add OpenCode Go catalog sync and fallback catalog updates for Codex, OpenAI, and Z.AI Coding Plan (China).
+- **Reasoning:** Edit or inherit reasoning levels per model. On supported Desktop versions, saving a known new model on Codex, OpenAI, Anthropic, or xAI fills in its supported levels when no override is set.
+- **Authorization and billing:** Sign in to Codex from its model card and set the organization Admin key from the OpenAI quota card. Both sections are collapsible.
+- **Interface:** Keep navigation and editor actions visible while scrolling, warn before discarding drafts, and choose between numeric or ring-style quotas in the composer.
 
 ## 0.7.5 — 2026-11-20
 

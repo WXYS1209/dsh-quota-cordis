@@ -111,7 +111,7 @@ test('Host construction wires runtime metadata explicitly rather than changing s
 test('current and previous release entries are unique, with no new Requirements section', async () => {
   const changelog = await readFile(new URL('../CHANGELOG.md', import.meta.url), 'utf8');
   assert.equal((changelog.match(/^## 0\.8\.0\b/gm) ?? []).length, 1);
-  assert.match(changelog, /^## 0\.8\.0 — 2026-12-04$/m);
+  assert.match(changelog, /^## 0\.8\.0 — 2026-12-08$/m);
   assert.equal((changelog.match(/^## 0\.7\.6\b/gm) ?? []).length, 0);
   assert.equal((changelog.match(/^## 0\.7\.5\b/gm) ?? []).length, 1);
   assert.match(changelog, /^## 0\.7\.5 — 2026-11-20$/m);
