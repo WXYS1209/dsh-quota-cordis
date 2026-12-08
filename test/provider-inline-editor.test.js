@@ -32,7 +32,7 @@ test('inline editor pins its original company through regrouping, route removal 
   assert.ok(editor.includes('const namespace = liveNamespace ?? openedNamespace'));
   assert.ok(editor.includes("const readOnly = !state.writable || state.status !== 'ready' || !liveNamespace"));
   assert.ok(editor.includes('if (busy || readOnly || stale || validationKey) return'));
-  assert.ok(editor.includes('if (!namespace || discoveryBusy || profileDisabled) return'));
+  assert.ok(editor.includes('if (!namespace || discoveryBusy || retentionBusy || profileDisabled) return'));
 });
 
 test('editing opens within the same provider article, without returning a replacement page', () => {
@@ -120,7 +120,7 @@ test('normal selection preserves existing backoff and omitted-mode user fields w
   assert.ok(editor.includes('schema.getPath(openedNamespace.user'));
   assert.ok(editor.includes('schema.getPath(namespace.base'));
   assert.ok(editor.includes('if (retryTouched && retryNode !== undefined) ops.push(...providerRetryPolicyOperations'));
-  assert.ok(editor.includes('manager.writeSettings(namespaceId, ops, revision, catalogTarget)'));
+  assert.ok(editor.includes('manager.writeSettings(namespaceId, writeOps, revision, catalogTarget)'));
   assert.ok(editor.includes('providerManagerRetryAlwaysHint'));
 });
 

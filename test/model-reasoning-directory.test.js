@@ -31,6 +31,24 @@ function fixture({ provider = 'sample', routes = [entry(provider)], profile, doc
   return { read: (route = provider, signal) => read(route, signal), calls };
 }
 
+test('only complete unanimous catalog evidence describes an unlisted ID’s fallback protocol', async () => {
+  const codex = 'openai-codex-responses';
+  const profile = { models: [{ id: 'outside' }] };
+  const builtins = [base('sample', 'builtin', codex), base('other', 'sibling', protocol)];
+  const known = await fixture({ builtins, profile }).read();
+  assert.deepEqual(known.models.map(m => m.id), ['outside']);
+  assert.deepEqual(known.catalogIds, ['builtin']);
+  assert.equal(known.catalogProtocol, codex);
+  for (const id of ['builtin', 'mixed']) {
+    const uncertain = await fixture({ profile, builtins: [...builtins, base('sample', id, protocol)] }).read();
+    assert.ok(uncertain.catalogIds.includes(id));
+    assert.equal(uncertain.catalogProtocol, null);
+  }
+  const custom = await fixture({ profile: { ...profile, api: protocol }, routes: [entry('sample', { declared: true })] }).read();
+  assert.equal(custom.catalogProtocol, null);
+  assert.equal(custom.catalogIds, null);
+});
+
 const only = async f => {
   const { models } = await f.read();
   assert.equal(models.length, 1);

@@ -186,8 +186,25 @@ window.__ModuleLoader__.load({
             reasoningLevelMap: mapping(model.reasoningLevelMap), inheritedReasoningLevelMap: mapping(model.inheritedReasoningLevelMap),
           });
         }
-        return models;
+        const catalogIds = Array.isArray(data.catalogIds) && data.catalogIds.length <= 1024
+          && data.catalogIds.every(validCatalogModelId) ? new Set(data.catalogIds) : null;
+        return { models, catalogIds, catalogProtocol: typeof data.catalogProtocol === 'string' ? data.catalogProtocol : null };
       } catch { return null; }
+    }
+    const AUTO_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
+    const AUTO_EFFORT_ROUTES = ['openai-codex', 'openai', 'anthropic', 'xai'];
+    async function requestModelEffortDefaults(baseURI, fetcher, provider, signal) {
+      if (!AUTO_EFFORT_ROUTES.includes(provider)) return [];
+      try {
+        const url = new URL('api/provider-quota-model-reasoning', baseURI);
+        url.search = new URLSearchParams({ provider, view: 'effort-defaults' });
+        const response = await fetcher(url, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+          signal, headers: { Accept: 'application/json' } });
+        if (!response.ok) return [];
+        const data = await response.json();
+        signal.throwIfAborted();
+        return Array.isArray(data?.defaults) && data.defaults.length <= 32 ? data.defaults : [];
+      } catch { return []; }
     }
     function isBundledProviderCatalog(entry, path) {
       return entry.settingsNs === 'llm-pi-ai' && entry.declared === false && path.length === 2 && path[0] === 'providers' && path[1] === entry.provider;
@@ -223,6 +240,37 @@ window.__ModuleLoader__.load({
       const models = ops.find(op => op.op === 'set' && op.path.length === modelPath.length && op.path.every((key, i) => key === modelPath[i]))?.value;
       const existing = new Set(previous.map(model => model?.id));
       return Array.isArray(models) ? [...new Set(models.map(model => model?.id).filter(id => validCatalogModelId(id) && !existing.has(id)))] : [];
+    }
+    async function withModelEffortDefaults(ops, modelPath, addedIds, rows, capability, requiredLevel, load, allowAdaptive = false) {
+      const op = ops.find(op => op.op === 'set' && op.path.length === modelPath.length && op.path.every((key, i) => key === modelPath[i]));
+      if (!capability || !Array.isArray(op?.value) || addedIds.length > CATALOG_PREPARATION_LIMIT) return ops;
+      const untouched = new Set(rows.filter(row => !row.reasoningTouched && row.source.reasoningEfforts === undefined).map(row => row.id.trim()));
+      const added = new Set(addedIds);
+      const wanted = new Map(op.value.filter(model => added.has(model.id) && untouched.has(model.id)
+        && !Object.hasOwn(model, 'reasoningEfforts') && model.compat?.supportsMidConvoEffort !== true).map(model => [model.id, model]));
+      if (!wanted.size) return ops;
+      try {
+        const defaults = await load();
+        const maps = new Map(), seen = new Set();
+        for (const entry of defaults) {
+          if (!wanted.has(entry?.id)) continue;
+          if (seen.has(entry.id)) return ops;
+          seen.add(entry.id);
+          if (!Array.isArray(entry.levels) || entry.levels.length > 8) continue;
+          const model = wanted.get(entry.id);
+          if (entry.adaptiveThinking !== undefined && (entry.adaptiveThinking !== true || !allowAdaptive
+              || (model.compat?.forceAdaptiveThinking !== undefined && model.compat.forceAdaptiveThinking !== true))) continue;
+          const levels = AUTO_EFFORT_LEVELS.filter(level => entry.levels.includes(level) && capability.levels.includes(level));
+          if (!levels.length || (requiredLevel !== undefined && !levels.includes(requiredLevel))) continue;
+          maps.set(entry.id, {
+            reasoningEfforts: Object.fromEntries(levels.map(level => [level, level])),
+            ...(entry.adaptiveThinking ? { compat: { ...model.compat, forceAdaptiveThinking: true } } : {}),
+          });
+        }
+        if (!maps.size) return ops;
+        return ops.map(operation => operation !== op ? operation : { ...op, value: op.value.map(model =>
+          maps.has(model.id) ? { ...model, ...maps.get(model.id) } : model) });
+      } catch { return ops; }
     }
     function providerSettingsRefusal(error, namespace, catalogTarget) {
       if (error?.code === 'settings/conflict') return { kind: 'conflict' };
@@ -299,7 +347,28 @@ window.__ModuleLoader__.load({
       if (!levels.some(level => level !== 'off')) return null;
       return { levels, levelsOnly, allowBlankOff: schemaCapability.allowBlankOff, levelMap, inheritedLevelMap };
     }
+    const MANUAL_REASONING_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+    const MANUAL_RESPONSES_APIS = ['openai-responses', 'openai-codex-responses', 'azure-openai-responses'];
+    function manualModelReasoningCapability(schemaCapability, { id, namespace, declared, catalog, inheritedIds, explicitApi, allowCatalogApi, compat }) {
+      if (namespace !== 'llm-pi-ai' || !schemaCapability || !validCatalogModelId(id) || inheritedIds.has(id)) return null;
+      if (!declared && (!catalog?.catalogIds || catalog.catalogIds.has(id))) return null;
+      const api = explicitApi ?? (allowCatalogApi ? catalog?.catalogProtocol : null);
+      // Only expose request-effort transports whose encoding is understood.
+      // The protocol does NOT establish what a particular model accepts.
+      const completions = api === 'openai-completions' && compat?.supportsReasoningEffort === true
+        && ['openai', 'deepseek', 'zai', 'qwen', 'together', 'baseten'].includes(compat.thinkingFormat);
+      if (!MANUAL_RESPONSES_APIS.includes(api) && !completions) return null;
+      const levels = MANUAL_REASONING_LEVELS.filter(level => schemaCapability.levels.includes(level));
+      // Omitting off makes DSH configure it as unsupported at the wire layer.
+      // A declared off:null can instead make Responses send effort:'none'.
+      return levels.length ? { manual: true, api, levels, levelsOnly: false } : null;
+    }
+    function manualReasoningTarget(route, endpoint, capability, id) {
+      return capability ? JSON.stringify([route, endpoint, capability.api, id.trim()]) : null;
+    }
     function verifiedReasoningWires(capability, level) {
+      if (capability.manual) return capability.levels.includes(level)
+        ? [level, ...MANUAL_REASONING_LEVELS.filter(value => value !== level)] : [];
       if (capability.levelsOnly) return [level];
       return [...new Set([capability.levelMap?.[level], capability.inheritedLevelMap?.[level]].filter(wire =>
         typeof wire === 'string' && wire.length > 0 || wire === null && level === 'off' && capability.allowBlankOff))];
@@ -345,7 +414,9 @@ window.__ModuleLoader__.load({
         const efforts = Object.entries(row.reasoningEntries);
         return !efforts.some(([level]) => level !== 'off') || efforts.some(([level, value]) => {
           const wire = row.reasoningTouched ? providerReasoningWireValue(level, value) : value;
-          return !capability.levels.includes(level) || (capability.levelMap ? !verifiedReasoningWires(capability, level).includes(wire) : capability.levelsOnly ? wire !== level
+          return !capability.levels.includes(level) || (capability.manual
+            ? typeof value !== 'string' || !value.trim() || !verifiedReasoningWires(capability, level).includes(wire)
+            : capability.levelMap ? !verifiedReasoningWires(capability, level).includes(wire) : capability.levelsOnly ? wire !== level
             : wire === null ? level !== 'off' || !capability.allowBlankOff : typeof wire !== 'string' || !wire.trim());
         });
       });
@@ -371,11 +442,26 @@ window.__ModuleLoader__.load({
       next.splice(to, 0, row);
       return next;
     }
-    function selectVisibleProviderCandidates(current, visible, alreadyAdded, selected) {
+    // Keep the current route list separate from the provider result. In particular,
+    // a live list can omit a currently enabled model without removing it.
+    function providerDiscoveryChoices(currentRows, candidates) {
+      const found = new Map(candidates.map(model => [model.id, model]));
+      const choices = new Map();
+      for (const row of currentRows) {
+        const id = row.id.trim();
+        if (id && !choices.has(id)) choices.set(id, { id, name: row.name || found.get(id)?.name, existing: true, discovered: found.has(id) });
+      }
+      for (const model of candidates) {
+        if (!choices.has(model.id)) choices.set(model.id, { id: model.id, name: model.name, existing: false, discovered: true });
+      }
+      return [...choices.values()];
+    }
+    function selectVisibleProviderCandidates(current, visible, selected) {
       const next = new Set(current);
       for (const model of visible) {
-        if (typeof model.id !== 'string' || alreadyAdded.has(model.id)) continue;
-        if (selected) next.add(model.id); else next.delete(model.id);
+        if (typeof model.id !== 'string') continue;
+        if (selected) next.add(model.id);
+        else next.delete(model.id);
       }
       return next;
     }
@@ -748,7 +834,7 @@ window.__ModuleLoader__.load({
         providerManagerCatalogRetainFailed: '无法确认完整的默认模型列表，未更改目录。请使用「获取可用模型」或重试；若仍不可用，请在 DSH 的模型设置中先核对完整列表。',
         providerManagerCatalogRetainRemapped: '此路由使用自定义连接，无法安全确认默认模型列表。未更改目录；请在 DSH 设置中核对完整列表后再修改。',
         providerManagerModelOverridesBlock: '此路由使用 modelOverrides。为保留现有覆盖项，不能在这里改用或编辑显式模型列表。请在 DSH 设置文档中清除覆盖项，或先将设置迁移到完整模型列表，再重新打开此编辑器。',
-        providerManagerCompanySearchLabel: '搜索提供商', providerManagerCompanySearchPlaceholder: '输入提供商名称或域名', providerManagerCompanySearchClear: '清除搜索', providerManagerCompanySearchResults: '项结果', providerManagerCompanySearchEmpty: '未找到匹配的提供商。请尝试提供商名称、品牌名称或域名。', providerManagerKeyHelp: 'API 密钥说明', providerManagerCloseDiscovery: '关闭模型选择', providerManagerSelectVisible: '全选当前可添加项', providerManagerRetryDiscovery: '重新获取', providerManagerDialogUnavailable: '当前窗口无法打开模型选择弹窗，请重新打开此设置页后重试。', providerManagerDiscoveryDraftHint: '勾选只会加入草稿，还需点击「保存配置」才能写入模型列表。', providerManagerRetryPolicy: '重试策略', providerManagerRetryDefault: '默认', providerManagerRetryNormal: '仅临时错误', providerManagerRetryAlways: '始终重试', providerManagerRetryCurrent: '保留现有策略', providerManagerRetryInvalid: '请选择受支持的重试策略。', providerManagerRetryAlwaysHint: '始终重试会持续到成功、取消或会话结束，可能产生更多请求。', providerManagerRestoreModels: '恢复默认模型', providerManagerCustomizeModels: '自定义模型目录', providerManagerFetchModels: '获取可用模型', providerManagerAddModel: '添加模型', providerManagerModelOrder: '调整模型顺序', providerManagerModelOrderHelp: '拖动排序，或聚焦后使用上、下方向键移动。', providerManagerOrderFiltered: '清除搜索后可排序。', providerManagerModelPosition: '模型位置', providerManagerNewKeyDraft: '新 API 密钥将在保存后生效。', providerManagerNativeAuthShort: '原生账户授权', providerManagerAuthentication: '认证', providerManagerConnectionSettings: '自定义设置', providerManagerNativeAuth: '此入口使用 DSH 原生账户授权；请在对应授权面板管理，不需要在此填写 API Key。', providerManagerModelAdvanced: '参数', providerManagerModelSearch: '搜索模型 ID 或名称', providerManagerCandidateSearch: '搜索发现的模型', providerManagerCandidatesSelected: '已选', providerManagerModelSearchEmpty: '没有匹配的模型。', providerManagerModelDraftNotice: '模型目录更改已加入草稿，点击「保存」后生效。', providerManagerModelLocateError: '定位问题模型', providerManagerCatalogInherited: '继承默认目录', providerManagerCatalogCustomized: '自定义目录', providerManagerTitle: '提供商与模型', providerManagerIntro: '各路由按生效请求主机名自动归并为提供商卡片。选择提供商查看路由并管理其配置、模型目录和 API Key。', providerManagerCompanyCellHint: '点击查看路由和配置', providerManagerRouteCountOne: '条已配置/启用路由', providerManagerRouteCount: '条已配置/启用路由', providerManagerCatalogCountOne: '项目录条目', providerManagerCatalogCount: '项目录条目', providerManagerReadOnlyRoute: '此路由在本页只读；请前往官方「模型」页或所属插件设置管理。', providerManagerManagedExternally: '配置由所属插件管理', providerManagerRouteHostsUnavailable: '部分请求主机名未能确认，已归入「无法识别请求域名」；不会按默认地址猜测提供商。请重新载入。', providerManagerNoHostSummary: '未识别主机名', providerManagerMoreHosts: '个域名', companyUnclassified: '无法识别请求域名', companyMoonshotAi: '月之暗面', companyAnthropic: 'Anthropic', companyGoogleGemini: 'Google', companySpaceXsiGrok: 'SpaceXSI', companyZhipuAi: '智谱 AI', providerManagerBackToCompanies: '返回提供商列表', providerManagerCompanyIntro: '此提供商的每个路由入口都保留独立配置；请在对应条目中新增或编辑。此处不会切换当前会话或默认模型。', providerManagerEditorBack: '返回提供商详情', providerManagerAdd: '新增提供商', providerManagerAddCustom: '新增自定义提供商', providerManagerRefresh: '重新载入', providerManagerLoading: '正在读取提供商配置…', providerManagerLoadFailed: '无法读取提供商目录或设置。请重新载入；若问题仍存在，请展开下方“安全运行时诊断”并分享状态（不含密钥或原始错误详情）。', providerManagerLoadStageLabel: '诊断阶段：', providerManagerLoadCauseLabel: '原因类别：', providerManagerLoadCauseRemoteUnavailable: '远程接口不可用', providerManagerLoadCauseMethodUnavailable: '远程方法未挂载', providerManagerLoadCauseCallRejected: '调用未返回 Remote 结果', providerManagerLoadCauseRemoteError: 'Remote 返回失败', providerManagerLoadCauseInvalidEnvelope: 'Remote 响应格式无效', providerManagerLoadCauseInvalidValue: '成功值不是数组', providerManagerLoadCauseSettingsRejected: '设置读取未完成', providerManagerLoadCauseLocalProcessing: '本地处理失败', providerManagerLoadCauseUnknown: '无法分类', providerManagerLoadCauseClientModuleGraphUnavailable: '客户端模块图不可用', providerManagerLoadCauseApiRemotesDependencyMissing: 'API Remotes 依赖未声明', providerManagerLoadCauseApiRemotesModuleMissing: 'API Remotes 模块缺失', providerManagerLoadCauseApiRemotesEntryMissing: 'API Remotes 插件入口缺失', providerManagerLoadCauseApiRemotesImportFailed: 'API Remotes 导入失败', providerManagerLoadCauseApiRemotesActivationFailed: 'API Remotes 激活失败', providerManagerLoadCauseApiRemotesEntryPending: 'API Remotes 仍在启动', providerManagerLoadCauseApiRemotesLoaderEntryMissing: '加载器中未找到 API Remotes 入口', providerManagerLoadCauseRemoteRootUnavailable: 'Remote 根服务未提供或未激活', providerManagerLoadCauseRemoteRootAccessError: 'Remote 根服务读取失败', providerManagerLoadCauseLlmNamespaceUnavailable: 'LLM Remote 命名空间未提供或未激活', providerManagerLoadCauseLlmNamespaceAccessError: 'LLM Remote 命名空间读取失败', providerManagerLoadCauseMethodAccessError: 'Remote 方法读取失败', providerManagerDiagTitle: '安全运行时诊断', providerManagerDiagNote: '仅显示预设状态类别；不包含原始错误、URL、密钥或配置值。', providerManagerDiagClientModules: '客户端模块图', providerManagerDiagApiDependency: 'API Remotes 依赖', providerManagerDiagApiModule: 'API Remotes 模块', providerManagerDiagApiEntry: 'API Remotes 插件入口', providerManagerDiagApiImport: 'API Remotes 导入', providerManagerDiagApiEntryState: 'API Remotes 生命周期', providerManagerDiagRemoteRoot: 'Remote 根服务', providerManagerDiagLlmNamespace: 'LLM Remote 命名空间', providerManagerDiagStateAvailable: '可用', providerManagerDiagStateAbsentOrInactive: '未提供或尚未激活', providerManagerDiagStateAccessError: '读取失败', providerManagerDiagStateInvalid: '格式无效', providerManagerDiagStateUnknown: '未知', providerManagerDiagStateDeclared: '已声明', providerManagerDiagStateNotDeclared: '未声明', providerManagerDiagStatePresent: '存在', providerManagerDiagStateAbsent: '缺失', providerManagerDiagStateImportFailed: '导入失败', providerManagerDiagStateNoRecordedFailure: '未记录导入失败', providerManagerDiagStateActivationFailed: '激活失败', providerManagerDiagStatePending: '等待中', providerManagerDiagStateLoading: '加载中', providerManagerDiagStateActive: '已激活', providerManagerDiagStateDisposed: '已释放', providerManagerDiagStateUnloading: '卸载中', providerManagerDiagStateMissing: '未找到', providerManagerLoadRemoteCodeLabel: 'Remote 错误代码：', providerManagerLoadStageProviders: '提供商列表', providerManagerLoadStageDirectory: '可配置提供商目录', providerManagerLoadStageSettings: '设置读取', providerManagerLoadStageProcessing: '本地数据处理', providerManagerReadOnly: '当前配置为只读；可查看但不能修改。', providerManagerNoProviders: '暂无可在此管理的提供商配置。', providerManagerNoAddable: '没有可新增的受支持提供商；可在官方「模型」页查看其他配置。', providerManagerChoose: '选择新增方式', providerManagerCatalog: '添加已知提供商', providerManagerCustom: '新增自定义 API 路由', providerManagerSelectCatalog: '选择提供商', providerManagerEdit: '编辑', providerManagerRemove: '移除配置', providerManagerCancel: '取消', providerManagerSave: '保存配置', providerManagerSaving: '正在保存…', providerManagerSaved: '更改已保存。', providerManagerUnknownCatalogModels: '以下模型不在 DSH 内置目录中：', providerManagerUnknownCatalogHint: 'DSH 保存目录外模型时需要为整条路由指定「协议」和「API 地址」，且协议会作用于该路由的全部模型。若该路由还包含其它协议的模型（例如 OpenCode Go），建议改用「新增自定义提供商」单独添加这些模型。', providerManagerUnknownCatalogConfirm: '确认将上方所选协议与 API 地址应用到整条路由', providerManagerUnknownCatalogConfirmRequired: '目录外模型需要先确认整条路由的协议与 API 地址，才能保存。',
+        providerManagerCompanySearchLabel: '搜索提供商', providerManagerCompanySearchPlaceholder: '输入提供商名称或域名', providerManagerCompanySearchClear: '清除搜索', providerManagerCompanySearchResults: '项结果', providerManagerCompanySearchEmpty: '未找到匹配的提供商。请尝试提供商名称、品牌名称或域名。', providerManagerKeyHelp: 'API 密钥说明', providerManagerCloseDiscovery: '关闭模型选择', providerManagerRetryDiscovery: '重新获取', providerManagerDialogUnavailable: '当前窗口无法打开模型选择弹窗，请重新打开此设置页后重试。', providerManagerDiscoveryDraftHint: '勾选添加、取消勾选移除。应用选择只更新草稿，点击「保存配置」才会生效。', providerManagerRetryPolicy: '重试策略', providerManagerRetryDefault: '默认', providerManagerRetryNormal: '仅临时错误', providerManagerRetryAlways: '始终重试', providerManagerRetryCurrent: '保留现有策略', providerManagerRetryInvalid: '请选择受支持的重试策略。', providerManagerRetryAlwaysHint: '始终重试会持续到成功、取消或会话结束，可能产生更多请求。', providerManagerRestoreModels: '恢复默认模型', providerManagerCustomizeModels: '自定义模型目录', providerManagerFetchModels: '获取可用模型', providerManagerAddModel: '添加模型', providerManagerModelOrder: '调整模型顺序', providerManagerModelOrderHelp: '拖动排序，或聚焦后使用上、下方向键移动。', providerManagerOrderFiltered: '清除搜索后可排序。', providerManagerModelPosition: '模型位置', providerManagerNewKeyDraft: '新 API 密钥将在保存后生效。', providerManagerNativeAuthShort: '原生账户授权', providerManagerAuthentication: '认证', providerManagerConnectionSettings: '自定义设置', providerManagerNativeAuth: '此入口使用 DSH 原生账户授权；请在对应授权面板管理，不需要在此填写 API Key。', providerManagerModelAdvanced: '参数', providerManagerModelSearch: '搜索模型 ID 或名称', providerManagerCandidateSearch: '搜索发现的模型', providerManagerCandidatesSelected: '已选', providerManagerModelSearchEmpty: '没有匹配的模型。', providerManagerModelDraftNotice: '模型目录更改已加入草稿，点击「保存」后生效。', providerManagerModelLocateError: '定位问题模型', providerManagerCatalogInherited: '继承默认目录', providerManagerCatalogCustomized: '自定义目录', providerManagerTitle: '提供商与模型', providerManagerIntro: '各路由按生效请求主机名自动归并为提供商卡片。选择提供商查看路由并管理其配置、模型目录和 API Key。', providerManagerCompanyCellHint: '点击查看路由和配置', providerManagerRouteCountOne: '条已配置/启用路由', providerManagerRouteCount: '条已配置/启用路由', providerManagerCatalogCountOne: '项目录条目', providerManagerCatalogCount: '项目录条目', providerManagerReadOnlyRoute: '此路由在本页只读；请前往官方「模型」页或所属插件设置管理。', providerManagerManagedExternally: '配置由所属插件管理', providerManagerRouteHostsUnavailable: '部分请求主机名未能确认，已归入「无法识别请求域名」；不会按默认地址猜测提供商。请重新载入。', providerManagerNoHostSummary: '未识别主机名', providerManagerMoreHosts: '个域名', companyUnclassified: '无法识别请求域名', companyMoonshotAi: '月之暗面', companyAnthropic: 'Anthropic', companyGoogleGemini: 'Google', companySpaceXsiGrok: 'SpaceXSI', companyZhipuAi: '智谱 AI', providerManagerBackToCompanies: '返回提供商列表', providerManagerCompanyIntro: '此提供商的每个路由入口都保留独立配置；请在对应条目中新增或编辑。此处不会切换当前会话或默认模型。', providerManagerEditorBack: '返回提供商详情', providerManagerAdd: '新增提供商', providerManagerAddCustom: '新增自定义提供商', providerManagerRefresh: '重新载入', providerManagerLoading: '正在读取提供商配置…', providerManagerLoadFailed: '无法读取提供商目录或设置。请重新载入；若问题仍存在，请展开下方“安全运行时诊断”并分享状态（不含密钥或原始错误详情）。', providerManagerLoadStageLabel: '诊断阶段：', providerManagerLoadCauseLabel: '原因类别：', providerManagerLoadCauseRemoteUnavailable: '远程接口不可用', providerManagerLoadCauseMethodUnavailable: '远程方法未挂载', providerManagerLoadCauseCallRejected: '调用未返回 Remote 结果', providerManagerLoadCauseRemoteError: 'Remote 返回失败', providerManagerLoadCauseInvalidEnvelope: 'Remote 响应格式无效', providerManagerLoadCauseInvalidValue: '成功值不是数组', providerManagerLoadCauseSettingsRejected: '设置读取未完成', providerManagerLoadCauseLocalProcessing: '本地处理失败', providerManagerLoadCauseUnknown: '无法分类', providerManagerLoadCauseClientModuleGraphUnavailable: '客户端模块图不可用', providerManagerLoadCauseApiRemotesDependencyMissing: 'API Remotes 依赖未声明', providerManagerLoadCauseApiRemotesModuleMissing: 'API Remotes 模块缺失', providerManagerLoadCauseApiRemotesEntryMissing: 'API Remotes 插件入口缺失', providerManagerLoadCauseApiRemotesImportFailed: 'API Remotes 导入失败', providerManagerLoadCauseApiRemotesActivationFailed: 'API Remotes 激活失败', providerManagerLoadCauseApiRemotesEntryPending: 'API Remotes 仍在启动', providerManagerLoadCauseApiRemotesLoaderEntryMissing: '加载器中未找到 API Remotes 入口', providerManagerLoadCauseRemoteRootUnavailable: 'Remote 根服务未提供或未激活', providerManagerLoadCauseRemoteRootAccessError: 'Remote 根服务读取失败', providerManagerLoadCauseLlmNamespaceUnavailable: 'LLM Remote 命名空间未提供或未激活', providerManagerLoadCauseLlmNamespaceAccessError: 'LLM Remote 命名空间读取失败', providerManagerLoadCauseMethodAccessError: 'Remote 方法读取失败', providerManagerDiagTitle: '安全运行时诊断', providerManagerDiagNote: '仅显示预设状态类别；不包含原始错误、URL、密钥或配置值。', providerManagerDiagClientModules: '客户端模块图', providerManagerDiagApiDependency: 'API Remotes 依赖', providerManagerDiagApiModule: 'API Remotes 模块', providerManagerDiagApiEntry: 'API Remotes 插件入口', providerManagerDiagApiImport: 'API Remotes 导入', providerManagerDiagApiEntryState: 'API Remotes 生命周期', providerManagerDiagRemoteRoot: 'Remote 根服务', providerManagerDiagLlmNamespace: 'LLM Remote 命名空间', providerManagerDiagStateAvailable: '可用', providerManagerDiagStateAbsentOrInactive: '未提供或尚未激活', providerManagerDiagStateAccessError: '读取失败', providerManagerDiagStateInvalid: '格式无效', providerManagerDiagStateUnknown: '未知', providerManagerDiagStateDeclared: '已声明', providerManagerDiagStateNotDeclared: '未声明', providerManagerDiagStatePresent: '存在', providerManagerDiagStateAbsent: '缺失', providerManagerDiagStateImportFailed: '导入失败', providerManagerDiagStateNoRecordedFailure: '未记录导入失败', providerManagerDiagStateActivationFailed: '激活失败', providerManagerDiagStatePending: '等待中', providerManagerDiagStateLoading: '加载中', providerManagerDiagStateActive: '已激活', providerManagerDiagStateDisposed: '已释放', providerManagerDiagStateUnloading: '卸载中', providerManagerDiagStateMissing: '未找到', providerManagerLoadRemoteCodeLabel: 'Remote 错误代码：', providerManagerLoadStageProviders: '提供商列表', providerManagerLoadStageDirectory: '可配置提供商目录', providerManagerLoadStageSettings: '设置读取', providerManagerLoadStageProcessing: '本地数据处理', providerManagerReadOnly: '当前配置为只读；可查看但不能修改。', providerManagerNoProviders: '暂无可在此管理的提供商配置。', providerManagerNoAddable: '没有可新增的受支持提供商；可在官方「模型」页查看其他配置。', providerManagerChoose: '选择新增方式', providerManagerCatalog: '添加已知提供商', providerManagerCustom: '新增自定义 API 路由', providerManagerSelectCatalog: '选择提供商', providerManagerEdit: '编辑', providerManagerRemove: '移除配置', providerManagerCancel: '取消', providerManagerSave: '保存配置', providerManagerSaving: '正在保存…', providerManagerSaved: '更改已保存。', providerManagerUnknownCatalogModels: '以下模型不在 DSH 内置目录中：', providerManagerUnknownCatalogHint: 'DSH 保存目录外模型时需要为整条路由指定「协议」和「API 地址」，且协议会作用于该路由的全部模型。若该路由还包含其它协议的模型（例如 OpenCode Go），建议改用「新增自定义提供商」单独添加这些模型。', providerManagerUnknownCatalogConfirm: '确认将上方所选协议与 API 地址应用到整条路由', providerManagerUnknownCatalogConfirmRequired: '目录外模型需要先确认整条路由的协议与 API 地址，才能保存。',
 providerManagerSavedModelUnlisted: '配置已保存，但暂未能确认新增模型出现在对话选择器里。请重新打开选择器，按模型 ID 搜索；若整个 OpenCode Go 分组都不显示，请检查该路由的 API Key。', providerManagerSaveCatalogRetry: '当前目录仍不能解析此模型。草稿已保留；请通过「获取可用模型」重新获取后再试，不要修改现有路由的协议或地址。', providerManagerSaveRejectedCatalog: '此路由无法解析新增模型，草稿已保留。请从草稿移除该模型，或明确选择单独的自定义提供商，不要为此修改现有路由。', providerManagerSaveFailed: '配置未能保存；请检查设置权限后重试。', providerManagerConflict: '设置在编辑期间已被其他操作修改。草稿仍保留，未自动覆盖或重试；重新载入会丢弃草稿。', providerManagerChanged: '此命名空间的设置版本已变化。为避免覆盖其他修改，当前草稿不可保存；可继续查看或明确丢弃草稿后重新载入。', providerManagerDiscardReload: '丢弃草稿并载入最新值', providerManagerRouteId: '路由 ID', providerManagerDisplayName: '显示名称（可选）', providerManagerBaseUrl: 'API 地址', providerManagerProtocol: '协议', providerManagerApiKey: 'API Key（可选）', providerManagerApiKeyPlaceholder: '输入新 Key；留空表示不更改', providerManagerCredentialConfigured: '已保存凭据（内容不会显示）', providerManagerCredentialMissing: '尚未保存凭据', providerManagerCredentialUnknown: '暂时无法读取凭据状态', providerManagerCredentialHelp: '新 Key 会存入 DSH 凭据服务；不会写入提供商配置或浏览器存储。', providerManagerCredentialSaveFailed: '提供商配置已保存，但凭据写入失败。草稿和 Key 输入仍保留；重试只会补写凭据。', providerManagerCredentialFieldUnavailable: '此提供商配置不支持 API Key 引用字段；请在官方「模型」页管理认证。', providerManagerCredentialClearHelp: '留空不会删除已有凭据；要清除凭据，请在官方「模型」页操作。', providerManagerActive: '已注册', providerManagerInactive: '适配器当前未注册', providerManagerConfigured: '已有配置', providerManagerNeedsSetup: '尚未配置', providerManagerAdvanced: '高级配置请前往官方「模型」页。', providerManagerModels: '模型目录', providerManagerModelId: '模型 ID', providerManagerModelName: '显示名称（可选）', providerManagerContextWindow: '上下文窗口（可选）', providerManagerMaxTokens: '最大输出 Tokens（可选）', providerManagerInput: '输入模态（可选）', providerManagerText: '文本', providerManagerImage: '图像', providerManagerAudio: '音频', providerManagerVideo: '视频', providerManagerAddModel: '添加模型', providerManagerDeleteModel: '删除模型', providerManagerUseDefaultModels: '使用提供商默认模型目录', providerManagerDiscover: '发现模型', providerManagerDiscovering: '正在查询…', providerManagerDiscoverHelp: '仅在点击后探测提供商；结果不会自动保存。请选择建议后确认添加，也可手动录入。', providerManagerDiscoveryFailed: '模型探测失败。请检查地址、协议和认证，或手动录入模型 ID。', providerManagerDiscoveryEmpty: '未发现模型；仍可手动录入。', providerManagerSuggestions: '模型建议', providerManagerSelectSuggestions: '选择要添加的模型，然后确认加入草稿。', providerManagerAddSelected: '将所选模型加入草稿', providerManagerNoSuggestions: '请选择至少一个模型建议。', providerManagerInvalidRouteId: '路由 ID 需以小写字母开头，仅含小写字母、数字和单个连字符分段。', providerManagerDuplicateRouteId: '此路由 ID 已被使用。', providerManagerInvalidBaseUrl: '请输入有效的 HTTP 或 HTTPS 地址。', providerManagerProtocolRequired: '请选择协议。', providerManagerModelsRequired: '自定义路由至少需要一个模型。', providerManagerModelIdRequired: '每个模型都必须有非空 ID。', providerManagerDuplicateModel: '模型 ID 不可重复。', providerManagerInvalidCapacity: '上下文窗口和最大 Tokens 必须为正整数。', providerManagerInvalidModalities: '输入模态值无效。', providerManagerConflictReloaded: '已载入当前配置。', providerManagerRemoveConfirm: '确认移除此配置？此操作不会卸载适配器，也不会删除已保存凭据。', providerManagerRemove: '移除配置', providerManagerRemoveFailed: '移除未完成。设置可能已变化；请重新载入并检查。', providerManagerRemoveSuccess: '配置已移除；凭据仍保留在 DSH 凭据服务中。', providerManagerCustomOnlyPiAi: '自定义路由使用已安装的 pi-ai 适配器；不会创建自定义 DeepSeek 适配器。', providerManagerDefaultEndpoint: '留空以使用提供商默认地址。', providerManagerNoCustomNamespace: '自定义路由所需的 pi-ai 设置不可用。'
       },
       en: {
@@ -756,7 +842,7 @@ providerManagerSavedModelUnlisted: '配置已保存，但暂未能确认新增�
         providerManagerCatalogRetainFailed: 'The complete default model list could not be verified, so the catalog was not changed. Try Fetch available models or retry. If it is still unavailable, verify the full list in DSH model settings before editing.',
         providerManagerCatalogRetainRemapped: 'This route uses custom connection settings. The full default model list could not be verified, so the catalog was not changed. Verify the full list in DSH settings before editing.',
         providerManagerModelOverridesBlock: 'This route uses modelOverrides. To preserve those settings, this editor cannot change its explicit model list. Clear the overrides in the DSH settings document, or migrate them to a complete model list there, then reopen this editor.',
-        providerManagerCompanySearchLabel: 'Search providers', providerManagerCompanySearchPlaceholder: 'Provider name or domain', providerManagerCompanySearchClear: 'Clear search', providerManagerCompanySearchResults: 'results', providerManagerCompanySearchEmpty: 'No matching providers. Try a provider name, brand name, or domain.', providerManagerKeyHelp: 'API key help', providerManagerCloseDiscovery: 'Close model selection', providerManagerSelectVisible: 'Select visible additions', providerManagerRetryDiscovery: 'Try again', providerManagerDialogUnavailable: 'The model dialog could not open. Reopen this settings page and try again.', providerManagerDiscoveryDraftHint: 'Selected models are added to the draft only. Save the configuration to write the model list.', providerManagerRetryPolicy: 'Retry policy', providerManagerRetryDefault: 'Default', providerManagerRetryNormal: 'Transient errors only', providerManagerRetryAlways: 'Always retry', providerManagerRetryCurrent: 'Keep existing policy', providerManagerRetryInvalid: 'Choose a supported retry policy.', providerManagerRetryAlwaysHint: 'Always retry continues until success, cancellation or session disposal and may make more requests.', providerManagerRestoreModels: 'Restore default models', providerManagerCustomizeModels: 'Customize model catalog', providerManagerFetchModels: 'Fetch available models', providerManagerAddModel: 'Add model', providerManagerModelOrder: 'Reorder model', providerManagerModelOrderHelp: 'Drag to reorder, or focus and use the Up and Down arrow keys.', providerManagerOrderFiltered: 'Clear search to reorder.', providerManagerModelPosition: 'Model position', providerManagerNewKeyDraft: 'The new API key takes effect after saving.', providerManagerNativeAuthShort: 'Native account authorization', providerManagerAuthentication: 'Authentication', providerManagerConnectionSettings: 'Custom settings', providerManagerNativeAuth: 'This entry uses native DSH account authorization. Manage it in its authorization panel; no API key is needed here.', providerManagerModelAdvanced: 'Details', providerManagerModelSearch: 'Search model ID or name', providerManagerCandidateSearch: 'Search discovered models', providerManagerCandidatesSelected: 'Selected', providerManagerModelSearchEmpty: 'No matching models.', providerManagerModelDraftNotice: 'Model catalog changes are in the draft. Choose Save to apply them.', providerManagerModelLocateError: 'Show model issue', providerManagerCatalogInherited: 'Inherited catalog', providerManagerCatalogCustomized: 'Custom catalog', providerManagerTitle: 'Providers and models', providerManagerIntro: 'Routes are grouped automatically into provider tiles by their effective request hostname. Select a provider to review its routes and manage configurations, model catalogs, and API keys.', providerManagerCompanyCellHint: 'Select to view routes and settings', providerManagerRouteCountOne: 'configured/active route', providerManagerRouteCount: 'configured/active routes', providerManagerCatalogCountOne: 'catalog entry', providerManagerCatalogCount: 'catalog entries', providerManagerReadOnlyRoute: 'This route is read-only here. Manage it on the official Models page or in its owning plugin settings.', providerManagerManagedExternally: 'Configuration managed by its owning plugin', providerManagerRouteHostsUnavailable: 'Some request hostnames could not be verified and are unclassified; catalog defaults are not used to guess a provider. Reload to retry.', providerManagerNoHostSummary: 'No hostname identified', providerManagerMoreHosts: 'more', companyUnclassified: 'Unclassified request URL', companyMoonshotAi: 'Moonshot AI', companyAnthropic: 'Anthropic', companyGoogleGemini: 'Google', companySpaceXsiGrok: 'SpaceXSI', companyZhipuAi: 'Zhipu AI', providerManagerBackToCompanies: 'Back to providers', providerManagerCompanyIntro: 'Each route under this provider keeps its own configuration. Add or edit it from the corresponding entry; this does not change the current session or default model.', providerManagerEditorBack: 'Back to provider details', providerManagerAdd: 'Add provider', providerManagerAddCustom: 'Add custom provider', providerManagerRefresh: 'Reload', providerManagerLoading: 'Loading provider configuration…', providerManagerLoadFailed: 'Could not read the provider directory or settings. Reload and try again; if it persists, expand “Safe runtime diagnostics” below and share the status values (no credentials or raw error details).', providerManagerLoadStageLabel: 'Diagnostic stage: ', providerManagerLoadCauseLabel: 'Failure category: ', providerManagerLoadCauseRemoteUnavailable: 'Remote service unavailable', providerManagerLoadCauseMethodUnavailable: 'Remote method not mounted', providerManagerLoadCauseCallRejected: 'Call rejected before a Remote result', providerManagerLoadCauseRemoteError: 'Remote returned a failure', providerManagerLoadCauseInvalidEnvelope: 'Remote response envelope is invalid', providerManagerLoadCauseInvalidValue: 'Successful value is not an array', providerManagerLoadCauseSettingsRejected: 'Settings read did not complete', providerManagerLoadCauseLocalProcessing: 'Local processing failed', providerManagerLoadCauseUnknown: 'Unclassified failure', providerManagerLoadCauseClientModuleGraphUnavailable: 'Client module graph unavailable', providerManagerLoadCauseApiRemotesDependencyMissing: 'API Remotes dependency not declared', providerManagerLoadCauseApiRemotesModuleMissing: 'API Remotes module missing', providerManagerLoadCauseApiRemotesEntryMissing: 'API Remotes plugin entry missing', providerManagerLoadCauseApiRemotesImportFailed: 'API Remotes import failed', providerManagerLoadCauseApiRemotesActivationFailed: 'API Remotes activation failed', providerManagerLoadCauseApiRemotesEntryPending: 'API Remotes entry is still starting', providerManagerLoadCauseApiRemotesLoaderEntryMissing: 'API Remotes entry missing from loader', providerManagerLoadCauseRemoteRootUnavailable: 'Remote root service absent or inactive', providerManagerLoadCauseRemoteRootAccessError: 'Could not read the Remote root service', providerManagerLoadCauseLlmNamespaceUnavailable: 'LLM Remote namespace absent or inactive', providerManagerLoadCauseLlmNamespaceAccessError: 'Could not read the LLM Remote namespace', providerManagerLoadCauseMethodAccessError: 'Could not read a Remote method', providerManagerDiagTitle: 'Safe runtime diagnostics', providerManagerDiagNote: 'Only fixed status categories are shown; raw errors, URLs, keys, and configuration values are excluded.', providerManagerDiagClientModules: 'Client module graph', providerManagerDiagApiDependency: 'API Remotes dependency', providerManagerDiagApiModule: 'API Remotes module', providerManagerDiagApiEntry: 'API Remotes plugin entry', providerManagerDiagApiImport: 'API Remotes import', providerManagerDiagApiEntryState: 'API Remotes lifecycle', providerManagerDiagRemoteRoot: 'Remote root service', providerManagerDiagLlmNamespace: 'LLM Remote namespace', providerManagerDiagStateAvailable: 'Available', providerManagerDiagStateAbsentOrInactive: 'Absent or inactive', providerManagerDiagStateAccessError: 'Read failed', providerManagerDiagStateInvalid: 'Invalid shape', providerManagerDiagStateUnknown: 'Unknown', providerManagerDiagStateDeclared: 'Declared', providerManagerDiagStateNotDeclared: 'Not declared', providerManagerDiagStatePresent: 'Present', providerManagerDiagStateAbsent: 'Absent', providerManagerDiagStateImportFailed: 'Import failed', providerManagerDiagStateNoRecordedFailure: 'No import failure recorded', providerManagerDiagStateActivationFailed: 'Activation failed', providerManagerDiagStatePending: 'Pending', providerManagerDiagStateLoading: 'Loading', providerManagerDiagStateActive: 'Active', providerManagerDiagStateDisposed: 'Disposed', providerManagerDiagStateUnloading: 'Unloading', providerManagerDiagStateMissing: 'Missing', providerManagerLoadRemoteCodeLabel: 'Remote error code: ', providerManagerLoadStageProviders: 'provider list', providerManagerLoadStageDirectory: 'configurable-provider directory', providerManagerLoadStageSettings: 'settings access', providerManagerLoadStageProcessing: 'local data processing', providerManagerReadOnly: 'This configuration is read-only. You can view it but cannot edit it.', providerManagerNoProviders: 'No provider configurations are manageable here yet.', providerManagerNoAddable: 'No supported provider is available to add. See the official Models page for other configurations.', providerManagerChoose: 'Choose how to add a provider', providerManagerCatalog: 'Add a known provider', providerManagerCustom: 'Add a custom API route', providerManagerSelectCatalog: 'Select a provider', providerManagerEdit: 'Edit', providerManagerRemove: 'Remove configuration', providerManagerCancel: 'Cancel', providerManagerSave: 'Save configuration', providerManagerSaving: 'Saving…', providerManagerSaved: 'Changes saved.', providerManagerUnknownCatalogModels: 'These models are not in the installed DSH catalog:', providerManagerUnknownCatalogHint: 'DSH needs an explicit protocol and API base URL for the whole route when saving models outside the installed catalog. The protocol applies to every model on this route; if the route also serves other protocols (OpenCode Go, for example), add these models through a separate custom provider instead.', providerManagerUnknownCatalogConfirm: 'Confirm applying the protocol and API base URL above to the whole route', providerManagerUnknownCatalogConfirmRequired: 'Confirm the route-wide protocol and API base URL before saving models outside the installed catalog.',
+        providerManagerCompanySearchLabel: 'Search providers', providerManagerCompanySearchPlaceholder: 'Provider name or domain', providerManagerCompanySearchClear: 'Clear search', providerManagerCompanySearchResults: 'results', providerManagerCompanySearchEmpty: 'No matching providers. Try a provider name, brand name, or domain.', providerManagerKeyHelp: 'API key help', providerManagerCloseDiscovery: 'Close model selection', providerManagerRetryDiscovery: 'Try again', providerManagerDialogUnavailable: 'The model dialog could not open. Reopen this settings page and try again.', providerManagerDiscoveryDraftHint: 'Check to add and uncheck to remove. Applying updates the draft only; save the configuration to make it effective.', providerManagerRetryPolicy: 'Retry policy', providerManagerRetryDefault: 'Default', providerManagerRetryNormal: 'Transient errors only', providerManagerRetryAlways: 'Always retry', providerManagerRetryCurrent: 'Keep existing policy', providerManagerRetryInvalid: 'Choose a supported retry policy.', providerManagerRetryAlwaysHint: 'Always retry continues until success, cancellation or session disposal and may make more requests.', providerManagerRestoreModels: 'Restore default models', providerManagerCustomizeModels: 'Customize model catalog', providerManagerFetchModels: 'Fetch available models', providerManagerAddModel: 'Add model', providerManagerModelOrder: 'Reorder model', providerManagerModelOrderHelp: 'Drag to reorder, or focus and use the Up and Down arrow keys.', providerManagerOrderFiltered: 'Clear search to reorder.', providerManagerModelPosition: 'Model position', providerManagerNewKeyDraft: 'The new API key takes effect after saving.', providerManagerNativeAuthShort: 'Native account authorization', providerManagerAuthentication: 'Authentication', providerManagerConnectionSettings: 'Custom settings', providerManagerNativeAuth: 'This entry uses native DSH account authorization. Manage it in its authorization panel; no API key is needed here.', providerManagerModelAdvanced: 'Details', providerManagerModelSearch: 'Search model ID or name', providerManagerCandidateSearch: 'Search discovered models', providerManagerCandidatesSelected: 'Selected', providerManagerModelSearchEmpty: 'No matching models.', providerManagerModelDraftNotice: 'Model catalog changes are in the draft. Choose Save to apply them.', providerManagerModelLocateError: 'Show model issue', providerManagerCatalogInherited: 'Inherited catalog', providerManagerCatalogCustomized: 'Custom catalog', providerManagerTitle: 'Providers and models', providerManagerIntro: 'Routes are grouped automatically into provider tiles by their effective request hostname. Select a provider to review its routes and manage configurations, model catalogs, and API keys.', providerManagerCompanyCellHint: 'Select to view routes and settings', providerManagerRouteCountOne: 'configured/active route', providerManagerRouteCount: 'configured/active routes', providerManagerCatalogCountOne: 'catalog entry', providerManagerCatalogCount: 'catalog entries', providerManagerReadOnlyRoute: 'This route is read-only here. Manage it on the official Models page or in its owning plugin settings.', providerManagerManagedExternally: 'Configuration managed by its owning plugin', providerManagerRouteHostsUnavailable: 'Some request hostnames could not be verified and are unclassified; catalog defaults are not used to guess a provider. Reload to retry.', providerManagerNoHostSummary: 'No hostname identified', providerManagerMoreHosts: 'more', companyUnclassified: 'Unclassified request URL', companyMoonshotAi: 'Moonshot AI', companyAnthropic: 'Anthropic', companyGoogleGemini: 'Google', companySpaceXsiGrok: 'SpaceXSI', companyZhipuAi: 'Zhipu AI', providerManagerBackToCompanies: 'Back to providers', providerManagerCompanyIntro: 'Each route under this provider keeps its own configuration. Add or edit it from the corresponding entry; this does not change the current session or default model.', providerManagerEditorBack: 'Back to provider details', providerManagerAdd: 'Add provider', providerManagerAddCustom: 'Add custom provider', providerManagerRefresh: 'Reload', providerManagerLoading: 'Loading provider configuration…', providerManagerLoadFailed: 'Could not read the provider directory or settings. Reload and try again; if it persists, expand “Safe runtime diagnostics” below and share the status values (no credentials or raw error details).', providerManagerLoadStageLabel: 'Diagnostic stage: ', providerManagerLoadCauseLabel: 'Failure category: ', providerManagerLoadCauseRemoteUnavailable: 'Remote service unavailable', providerManagerLoadCauseMethodUnavailable: 'Remote method not mounted', providerManagerLoadCauseCallRejected: 'Call rejected before a Remote result', providerManagerLoadCauseRemoteError: 'Remote returned a failure', providerManagerLoadCauseInvalidEnvelope: 'Remote response envelope is invalid', providerManagerLoadCauseInvalidValue: 'Successful value is not an array', providerManagerLoadCauseSettingsRejected: 'Settings read did not complete', providerManagerLoadCauseLocalProcessing: 'Local processing failed', providerManagerLoadCauseUnknown: 'Unclassified failure', providerManagerLoadCauseClientModuleGraphUnavailable: 'Client module graph unavailable', providerManagerLoadCauseApiRemotesDependencyMissing: 'API Remotes dependency not declared', providerManagerLoadCauseApiRemotesModuleMissing: 'API Remotes module missing', providerManagerLoadCauseApiRemotesEntryMissing: 'API Remotes plugin entry missing', providerManagerLoadCauseApiRemotesImportFailed: 'API Remotes import failed', providerManagerLoadCauseApiRemotesActivationFailed: 'API Remotes activation failed', providerManagerLoadCauseApiRemotesEntryPending: 'API Remotes entry is still starting', providerManagerLoadCauseApiRemotesLoaderEntryMissing: 'API Remotes entry missing from loader', providerManagerLoadCauseRemoteRootUnavailable: 'Remote root service absent or inactive', providerManagerLoadCauseRemoteRootAccessError: 'Could not read the Remote root service', providerManagerLoadCauseLlmNamespaceUnavailable: 'LLM Remote namespace absent or inactive', providerManagerLoadCauseLlmNamespaceAccessError: 'Could not read the LLM Remote namespace', providerManagerLoadCauseMethodAccessError: 'Could not read a Remote method', providerManagerDiagTitle: 'Safe runtime diagnostics', providerManagerDiagNote: 'Only fixed status categories are shown; raw errors, URLs, keys, and configuration values are excluded.', providerManagerDiagClientModules: 'Client module graph', providerManagerDiagApiDependency: 'API Remotes dependency', providerManagerDiagApiModule: 'API Remotes module', providerManagerDiagApiEntry: 'API Remotes plugin entry', providerManagerDiagApiImport: 'API Remotes import', providerManagerDiagApiEntryState: 'API Remotes lifecycle', providerManagerDiagRemoteRoot: 'Remote root service', providerManagerDiagLlmNamespace: 'LLM Remote namespace', providerManagerDiagStateAvailable: 'Available', providerManagerDiagStateAbsentOrInactive: 'Absent or inactive', providerManagerDiagStateAccessError: 'Read failed', providerManagerDiagStateInvalid: 'Invalid shape', providerManagerDiagStateUnknown: 'Unknown', providerManagerDiagStateDeclared: 'Declared', providerManagerDiagStateNotDeclared: 'Not declared', providerManagerDiagStatePresent: 'Present', providerManagerDiagStateAbsent: 'Absent', providerManagerDiagStateImportFailed: 'Import failed', providerManagerDiagStateNoRecordedFailure: 'No import failure recorded', providerManagerDiagStateActivationFailed: 'Activation failed', providerManagerDiagStatePending: 'Pending', providerManagerDiagStateLoading: 'Loading', providerManagerDiagStateActive: 'Active', providerManagerDiagStateDisposed: 'Disposed', providerManagerDiagStateUnloading: 'Unloading', providerManagerDiagStateMissing: 'Missing', providerManagerLoadRemoteCodeLabel: 'Remote error code: ', providerManagerLoadStageProviders: 'provider list', providerManagerLoadStageDirectory: 'configurable-provider directory', providerManagerLoadStageSettings: 'settings access', providerManagerLoadStageProcessing: 'local data processing', providerManagerReadOnly: 'This configuration is read-only. You can view it but cannot edit it.', providerManagerNoProviders: 'No provider configurations are manageable here yet.', providerManagerNoAddable: 'No supported provider is available to add. See the official Models page for other configurations.', providerManagerChoose: 'Choose how to add a provider', providerManagerCatalog: 'Add a known provider', providerManagerCustom: 'Add a custom API route', providerManagerSelectCatalog: 'Select a provider', providerManagerEdit: 'Edit', providerManagerRemove: 'Remove configuration', providerManagerCancel: 'Cancel', providerManagerSave: 'Save configuration', providerManagerSaving: 'Saving…', providerManagerSaved: 'Changes saved.', providerManagerUnknownCatalogModels: 'These models are not in the installed DSH catalog:', providerManagerUnknownCatalogHint: 'DSH needs an explicit protocol and API base URL for the whole route when saving models outside the installed catalog. The protocol applies to every model on this route; if the route also serves other protocols (OpenCode Go, for example), add these models through a separate custom provider instead.', providerManagerUnknownCatalogConfirm: 'Confirm applying the protocol and API base URL above to the whole route', providerManagerUnknownCatalogConfirmRequired: 'Confirm the route-wide protocol and API base URL before saving models outside the installed catalog.',
 providerManagerSavedModelUnlisted: 'Configuration saved, but some new models could not be confirmed in the chat picker. Reopen the picker and search by model ID. If the whole OpenCode Go group is missing, check that route’s API key.', providerManagerSaveCatalogRetry: 'The current catalog cannot resolve this model. Your draft is retained. Use Fetch available models and try again without changing the route protocol or address.', providerManagerSaveRejectedCatalog: 'This route cannot resolve the added model. Your draft is retained. Remove the model or explicitly use a separate custom provider without changing this route.', providerManagerSaveFailed: 'Configuration could not be saved. Check settings access and try again.', providerManagerConflict: 'Settings changed while you were editing. Your draft is retained; it was not overwritten or retried automatically. Reloading will discard the draft.', providerManagerChanged: 'This namespace revision changed. To avoid overwriting another edit, this draft cannot be saved; keep reviewing it or explicitly discard it and reload.', providerManagerDiscardReload: 'Discard draft and reload latest', providerManagerRouteId: 'Route ID', providerManagerDisplayName: 'Display name (optional)', providerManagerBaseUrl: 'API base URL', providerManagerProtocol: 'Protocol', providerManagerApiKey: 'API key (optional)', providerManagerApiKeyPlaceholder: 'Enter a new key; leave blank to keep the current value', providerManagerCredentialConfigured: 'Credential saved (value is never shown)', providerManagerCredentialMissing: 'No credential saved', providerManagerCredentialUnknown: 'Credential status is temporarily unavailable', providerManagerCredentialHelp: 'New keys go to DSH credentials only, never provider settings or browser storage.', providerManagerCredentialSaveFailed: 'Provider settings were saved, but the credential write failed. The draft and key input are retained; retrying will only write the credential.', providerManagerCredentialFieldUnavailable: 'This provider profile cannot reference an API key here. Manage authentication on the official Models page.', providerManagerCredentialClearHelp: 'A blank field does not delete an existing credential. To clear it, use the official Models page.', providerManagerActive: 'Registered', providerManagerInactive: 'Adapter is not currently registered', providerManagerConfigured: 'Configured', providerManagerNeedsSetup: 'Not configured', providerManagerAdvanced: 'Use the official Models page for advanced configuration.', providerManagerModels: 'Model catalog', providerManagerModelId: 'Model ID', providerManagerModelName: 'Display name (optional)', providerManagerContextWindow: 'Context window (optional)', providerManagerMaxTokens: 'Maximum output tokens (optional)', providerManagerInput: 'Input modalities (optional)', providerManagerText: 'Text', providerManagerImage: 'Image', providerManagerAudio: 'Audio', providerManagerVideo: 'Video', providerManagerAddModel: 'Add model', providerManagerDeleteModel: 'Remove model', providerManagerUseDefaultModels: 'Use the provider’s default model catalog', providerManagerDiscover: 'Discover models', providerManagerDiscovering: 'Checking…', providerManagerDiscoverHelp: 'Probe the provider only when clicked. Results are not saved automatically; select and confirm suggestions, or enter model IDs manually.', providerManagerDiscoveryFailed: 'Model discovery failed. Check the endpoint, protocol, and authentication, or enter model IDs manually.', providerManagerDiscoveryEmpty: 'No models were found; you can still add one manually.', providerManagerSuggestions: 'Model suggestions', providerManagerSelectSuggestions: 'Select suggestions to add, then confirm them into the draft.', providerManagerAddSelected: 'Add selected models to draft', providerManagerNoSuggestions: 'Select at least one suggestion.', providerManagerInvalidRouteId: 'Route IDs must start with a lowercase letter and use lowercase letters, digits, and single hyphen separators.', providerManagerDuplicateRouteId: 'This route ID is already in use.', providerManagerInvalidBaseUrl: 'Enter a valid HTTP or HTTPS URL.', providerManagerProtocolRequired: 'Select a protocol.', providerManagerModelsRequired: 'A custom route needs at least one model.', providerManagerModelIdRequired: 'Every model needs a non-empty ID.', providerManagerDuplicateModel: 'Model IDs must be unique.', providerManagerInvalidCapacity: 'Context window and maximum tokens must be positive integers.', providerManagerInvalidModalities: 'Invalid input modality.', providerManagerConflictReloaded: 'Current configuration loaded.', providerManagerRemoveConfirm: 'Remove this configuration? This will not uninstall its adapter or delete its saved credential.', providerManagerRemoveFailed: 'Removal was not completed. Settings may have changed; reload and review them.', providerManagerRemoveSuccess: 'Configuration removed. Its credential remains in DSH credentials.', providerManagerCustomOnlyPiAi: 'Custom routes use the installed pi-ai adapter; this does not create a custom DeepSeek adapter.', providerManagerDefaultEndpoint: 'Leave blank to use the provider default endpoint.', providerManagerNoCustomNamespace: 'The pi-ai settings required for custom routes are unavailable.'
       },
     };
@@ -782,7 +868,9 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
          providerManagerDiscoveryFallbackUnsupported: '当前路由不支持实时发现。', providerManagerDiscoverySupplementUnavailable: '补充目录暂不可用；当前仅显示内置目录，可重新获取。', providerManagerDiscoveryFallbackUnsafe: '无法安全查询此地址。', providerManagerDiscoveryFallbackFailed: '未能获取有效的模型列表。', providerManagerDiscoveryFallbackTimeout: '平台查询超时。', providerManagerDiscoveryFallbackAuthentication: '平台认证失败。', providerManagerDiscoveryFallbackMissingCredential: '缺少平台查询凭据。',
          providerManagerDiscoveryFallbackNetwork: '连接平台失败，请检查网络连接。', providerManagerDiscoveryFallbackPlatformError: '平台返回错误，未能获取模型列表。',
         providerManagerUiDiscoveryFailed: '模型发现失败。可手动添加模型；Key 和服务器响应不会显示在错误信息中。',
-        providerManagerUiDiscoveryNone: '没有找到可添加的模型。', providerManagerUiAddSelected: '添加所选模型',
+        providerManagerUiDiscoveryNone: '没有找到可添加的模型。', providerManagerDiscoveryApply: '应用选择',
+        providerManagerDiscoveryInherited: '默认目录', providerManagerDiscoveryInDraft: '已在模型列表中',
+        providerManagerDiscoveryNotReturned: '未在本次查询中返回', providerManagerDiscoverySelectAll: '全选当前显示项',
         providerManagerUiNoSelected: '请先选择至少一个模型。', providerManagerUiRouteIdInvalid: '路由 ID 格式无效：使用小写字母、数字和连字符，并以字母开头。',
         providerManagerUiRouteIdTaken: '此路由 ID 已被使用。', providerManagerUiBaseUrlInvalid: '请输入有效的 HTTP 或 HTTPS 地址（不能包含用户名或密码）。',
         providerManagerUiProtocolRequired: '请选择此路由使用的协议。', providerManagerUiKeyRequired: '此协议必须提供 API Key。', providerManagerUiModelsRequired: '至少添加一个模型。', providerManagerUiNoModelsYet: '请使用下方的“手动添加模型”按钮添加目录条目。', providerManagerUiNothingToSave: '没有需要保存的更改。',
@@ -791,6 +879,8 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
          providerManagerReasoning: '推理档位', providerManagerReasoningInherit: '继承模型目录', providerManagerReasoningDisabled: '不提供档位', providerManagerReasoningCustom: '自定义可选档位',
           providerManagerReasoningEffective: '对话可选', providerManagerReasoningDraft: '保存后可选', providerManagerReasoningNone: '无可选档位', providerManagerReasoningUnconfirmed: '档位未确认',
           providerManagerReasoningReadOnly: '无法确认可编辑的档位，保留现有设置。', providerManagerReasoningRestore: '恢复继承', providerManagerReasoningAdvanced: '高级：平台参数映射',
+          providerManagerReasoningManual: '手动声明档位', providerManagerReasoningManualHelp: '目录未提供此模型的档位。请仅勾选供应商文档明确支持的档位；Quota+ 不会探测或验证服务端是否接受。不提供 Off。',
+          providerManagerReasoningManualChanged: '模型 ID、路由、协议或连接地址已更改。请撤销本次档位编辑后，为新目标重新声明。',
           providerManagerReasoningCatalog: '目录内模型的推理档位', providerManagerReasoningCatalogHelp: '展开模型查看档位。保存只修改改过档位的模型，不替换默认模型目录。',
           providerManagerReasoningSearchMore: '最多显示前 80 个匹配模型，请搜索模型名或 ID 缩小范围。',
           providerManagerReasoningRouteChanged: '连接或模型 ID 已更改。请撤销这次档位编辑，保存后再确认可选档位。', providerManagerReasoningDiscard: '撤销本次档位编辑', providerManagerReasoningKeepDefault: '必须保留路由已配置的默认档位',
@@ -818,7 +908,9 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
          providerManagerDiscoveryFallbackUnsupported: 'This route does not support live discovery.', providerManagerDiscoverySupplementUnavailable: 'The supplemental catalog is unavailable. Only built-in results are shown; try fetching again.', providerManagerDiscoveryFallbackUnsafe: 'This address cannot be queried safely.', providerManagerDiscoveryFallbackFailed: 'Could not get a usable model list.', providerManagerDiscoveryFallbackTimeout: 'The platform query timed out.', providerManagerDiscoveryFallbackAuthentication: 'Platform authentication failed.', providerManagerDiscoveryFallbackMissingCredential: 'No credential was available for the platform query.',
          providerManagerDiscoveryFallbackNetwork: 'Could not reach the platform. Check your network connection.', providerManagerDiscoveryFallbackPlatformError: 'The platform returned an error instead of a model list.',
         providerManagerUiDiscoveryFailed: 'Model discovery failed. You can add models manually; keys and server responses are not shown in error text.',
-        providerManagerUiDiscoveryNone: 'No addable models were found.', providerManagerUiAddSelected: 'Add selected models',
+        providerManagerUiDiscoveryNone: 'No addable models were found.', providerManagerDiscoveryApply: 'Apply selection',
+        providerManagerDiscoveryInherited: 'Default catalog', providerManagerDiscoveryInDraft: 'In the model list',
+        providerManagerDiscoveryNotReturned: 'Not returned by this query', providerManagerDiscoverySelectAll: 'Select visible models',
         providerManagerUiNoSelected: 'Select at least one model first.', providerManagerUiRouteIdInvalid: 'Invalid route ID. Use lowercase letters, digits, and hyphens, starting with a letter.',
         providerManagerUiRouteIdTaken: 'This route ID is already in use.', providerManagerUiBaseUrlInvalid: 'Enter a valid HTTP or HTTPS URL without a username or password.',
         providerManagerUiProtocolRequired: 'Choose the protocol for this route.', providerManagerUiKeyRequired: 'This protocol requires an API key.', providerManagerUiModelsRequired: 'Add at least one model.', providerManagerUiNoModelsYet: 'Use the button below to add a model to this catalog.', providerManagerUiNothingToSave: 'There are no changes to save.',
@@ -827,6 +919,8 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
          providerManagerReasoning: 'Reasoning levels', providerManagerReasoningInherit: 'Inherit model catalog', providerManagerReasoningDisabled: 'Offer no levels', providerManagerReasoningCustom: 'Customize available levels',
           providerManagerReasoningEffective: 'Available in chats', providerManagerReasoningDraft: 'Available after saving', providerManagerReasoningNone: 'No selectable levels', providerManagerReasoningUnconfirmed: 'Levels not confirmed',
           providerManagerReasoningReadOnly: 'Editable levels could not be confirmed. Existing settings are kept.', providerManagerReasoningRestore: 'Restore inherited settings', providerManagerReasoningAdvanced: 'Advanced: platform value mapping',
+          providerManagerReasoningManual: 'Declare levels manually', providerManagerReasoningManualHelp: 'The catalog does not describe this model’s levels. Select only levels listed by the provider; Quota+ does not probe or verify server support. Off is not offered.',
+          providerManagerReasoningManualChanged: 'The model ID, route, protocol, or address changed. Discard these level edits and declare them again for the new target.',
           providerManagerReasoningCatalog: 'Reasoning levels for catalog models', providerManagerReasoningCatalogHelp: 'Expand a model to view levels. Saving updates only the models you edited and does not replace the default catalog.',
           providerManagerReasoningSearchMore: 'Showing at most the first 80 matches. Search by model name or ID to narrow the list.',
           providerManagerReasoningRouteChanged: 'The connection or model ID changed. Discard these level edits and save before checking the available levels again.', providerManagerReasoningDiscard: 'Discard these level edits', providerManagerReasoningKeepDefault: 'Keep the route’s configured default level',
@@ -1955,6 +2049,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             },
             discoverModels: (namespace, request, signal) => requestProviderModelDiscovery(document.baseURI, fetch, namespace, request, signal),
             readReasoningModels: (provider, signal) => requestProviderReasoningModels(document.baseURI, fetch, provider, AbortSignal.any([signal, AbortSignal.timeout(5000)])),
+            readModelEffortDefaults: provider => requestModelEffortDefaults(document.baseURI, fetch, provider, AbortSignal.timeout(1800)),
             readRetainedModels: (provider, signal) => readRetainedProviderModels(document.baseURI, fetch, provider, AbortSignal.any([signal, AbortSignal.timeout(5000)])),
             prepareModels: (provider, ids) => requestProviderCatalogPreparation(document.baseURI, fetch, provider, ids, AbortSignal.timeout(10000)),
             verifyPickerModels: (provider, ids) => requestProviderCatalogPreparation(document.baseURI, fetch, provider, ids, AbortSignal.timeout(6500), true),
@@ -2405,12 +2500,12 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                 'aria-label': t('providerManagerReasoning'), 'aria-invalid': invalid?.(field), 'aria-describedby': [helpId, describedBy?.(field)].filter(Boolean).join(' '),
                 onChange: event => {
                   const reasoningMode = event.target.value;
-                  const selected = metadata?.effectiveLevels?.length ? metadata.effectiveLevels : metadata?.inheritedLevels ?? [];
+                  const selected = capability.manual ? [] : metadata?.effectiveLevels?.length ? metadata.effectiveLevels : metadata?.inheritedLevels ?? [];
                   const reasoningEntries = reasoningMode === 'custom' && !Object.keys(entries).length
                     ? Object.fromEntries(selected.filter(level => capability.levels.includes(level)).map(level => [level, levelValue(level)])) : entries;
                   onChange({ reasoningMode, reasoningEntries, reasoningTouched: true });
-                } }, ...modes.map(([value, label]) => h('option', { key: value, value }, t(`providerManagerReasoning${label}`))))),
-              h('p', { id: helpId, className: 'pq-manager-note' }, t('providerManagerReasoningHelp')),
+                } }, ...modes.map(([value, label]) => h('option', { key: value, value }, t(capability.manual && value === 'custom' ? 'providerManagerReasoningManual' : `providerManagerReasoning${label}`))))),
+              h('p', { id: helpId, className: 'pq-manager-note' }, t(capability.manual ? 'providerManagerReasoningManualHelp' : 'providerManagerReasoningHelp')),
               row.reasoningMode === 'custom' ? h('div', null,
                 unused.length ? h('div', null, h('p', { className: 'pq-manager-note' }, t('providerManagerReasoningUnavailable')),
                   ...unused.map(level => h('button', { key: level, type: 'button', className: 'pq-button', onClick: () => {
@@ -2488,7 +2583,8 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const [formError, setFormError] = React.useState(null);
           const [catalogErrorId, setCatalogErrorId] = React.useState(null);
           const [retainedModelIds, setRetainedModelIds] = React.useState(null);
-          const [reasoningModels, setReasoningModels] = React.useState(null);
+          const [reasoningCatalog, setReasoningCatalog] = React.useState(null);
+          const reasoningModels = reasoningCatalog?.models;
           const [reasoningDrafts, setReasoningDrafts] = React.useState(() => new Map());
           const [reasoningSearch, setReasoningSearch] = React.useState('');
           const [reasoningLoads, setReasoningLoads] = React.useState('idle');
@@ -2504,6 +2600,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const [discoveryError, setDiscoveryError] = React.useState(false);
           const [candidates, setCandidates] = React.useState([]);
           const [selectedCandidates, setSelectedCandidates] = React.useState(() => new Set());
+          const [discoveryBaseline, setDiscoveryBaseline] = React.useState(null);
           const backButtonRef = React.useRef(null);
           const discoveryController = React.useRef(null);
           const profileCommittedRef = React.useRef(false);
@@ -2518,10 +2615,10 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             if (namespaceId !== 'llm-pi-ai' || isNewCustom || !routeId) return;
             const controller = new AbortController();
             setReasoningLoads('loading');
-            void manager.readReasoningModels(routeId, controller.signal).then(models => {
+            void manager.readReasoningModels(routeId, controller.signal).then(catalog => {
               if (controller.signal.aborted) return;
-              setReasoningModels(models);
-              setReasoningLoads(models ? 'ready' : 'unavailable');
+              setReasoningCatalog(catalog);
+              setReasoningLoads(catalog ? 'ready' : 'unavailable');
             });
             return () => controller.abort();
           }, [manager, namespaceId, isNewCustom, routeId, currentRevision, reasoningRetry]);
@@ -2561,12 +2658,12 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             : [];
           const shownModelRows = useDefaultCatalog ? (inheritedSources ?? []).map((model, index) => providerModelDraftRow(model, `inherited-${index}`)) : modelRows;
           const visibleModelRows = filterProviderModelDraftRows(shownModelRows, modelQuery);
-          const visibleCandidates = filterProviderModelDraftRows(candidates, candidateQuery);
-          const addedModelIds = new Set(shownModelRows.map(row => row.id.trim()).filter(Boolean));
-          const selectedCandidateCount = candidates.filter(model => selectedCandidates.has(model.id) && !addedModelIds.has(model.id)).length;
-          const visibleSelectableCandidates = visibleCandidates.map(({ row }) => row).filter(model => !addedModelIds.has(model.id));
-          const allVisibleSelected = visibleSelectableCandidates.length > 0 && visibleSelectableCandidates.every(model => selectedCandidates.has(model.id));
-          const someVisibleSelected = visibleSelectableCandidates.some(model => selectedCandidates.has(model.id));
+          const discoveryChoices = providerDiscoveryChoices(discoveryBaseline ?? [], candidates);
+          const visibleCandidates = filterProviderModelDraftRows(discoveryChoices, candidateQuery);
+          const selectedCandidateCount = discoveryChoices.filter(model => selectedCandidates.has(model.id)).length;
+          const selectionChanged = discoveryChoices.some(model => model.existing !== selectedCandidates.has(model.id));
+          const allVisibleSelected = visibleCandidates.length > 0 && visibleCandidates.every(({ row }) => selectedCandidates.has(row.id));
+          const someVisibleSelected = visibleCandidates.some(({ row }) => selectedCandidates.has(row.id));
           const hasInheritedCatalog = bundledCatalog || Array.isArray(inheritedCatalog);
           const hasUserCatalog = Boolean(namespace && path.length && schema.hasPath(namespace.user, [...path, 'models']));
           const routeTaken = isNewCustom && !profileCommittedRef.current && routeId.length > 0 && (
@@ -2587,8 +2684,19 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             } catch { urlValid = false; }
           }
           const metadataFor = id => reasoningModels?.get(id);
-          const capabilityFor = row => !endpointChanged && !protocolChanged && !isNewCustom && row.id === row.source.id
+          const verifiedCapabilityFor = row => !endpointChanged && !protocolChanged && !isNewCustom && row.id === row.source.id
             ? verifiedModelReasoningCapability(reasoningSchema, metadataFor(row.id)) : null;
+          const manualCapabilityFor = row => !useDefaultCatalog && !hasModelOverrides && (!isCustomRoute || urlText && urlValid)
+            && (row.id.trim() === row.source.id || row.source.reasoningEfforts === undefined)
+            ? manualModelReasoningCapability(reasoningSchema, {
+                id: row.id.trim(), namespace: namespaceId, declared: isCustomRoute, catalog: reasoningCatalog,
+                inheritedIds: inheritedCatalogIds, explicitApi: isCustomRoute ? protocol : openedProfile.api,
+                allowCatalogApi: !endpointChanged && !protocolChanged,
+                compat: { ...openedProfile.compat, ...row.source.compat },
+              }) : null;
+          const manualTargetFor = row => manualReasoningTarget(routeId, urlText, manualCapabilityFor(row), row.id);
+          const manualTargetChanged = row => !!row.manualReasoningTarget && row.manualReasoningTarget !== manualTargetFor(row);
+          const capabilityFor = row => manualTargetChanged(row) ? null : manualCapabilityFor(row) ?? verifiedCapabilityFor(row);
           const implicitReasoning = catalogRouteUnchanged && openedUsesNative && useDefaultCatalog && !catalogChoiceTouched && target.configured;
           const userOverrides = openedNamespace ? schema.getPath(openedNamespace.user, overridesPath) : undefined;
           const inheritedOverrides = openedNamespace ? schema.getPath(openedNamespace.base, overridesPath) : undefined;
@@ -2615,8 +2723,9 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             && row.id === row.source.id && row.source.reasoningEfforts !== undefined;
           const nativeReasoningIssue = providerReasoningIssue(nativeReasoningRows, nativeCapabilityFor, false, nativeCanRestore);
           const touchedReasoningRows = [...nativeReasoningRows, ...modelRows.filter(row => row.reasoningTouched)];
-          const reasoningRouteChanged = touchedReasoningRows.length > 0 && (endpointChanged || protocolChanged
-            || modelRows.some(row => row.reasoningTouched && row.id !== row.source.id));
+          const manualReasoningChanged = !useDefaultCatalog && modelRows.some(manualTargetChanged);
+          const reasoningRouteChanged = touchedReasoningRows.some(row => !row.manualReasoningTarget && (endpointChanged || protocolChanged
+            || (row.source.id !== row.id && !nativeReasoningRows.includes(row))));
           const requiredReasoning = openedProfile.reasoning;
           const dropsReasoningDefault = typeof requiredReasoning === 'string' && touchedReasoningRows.some(row => {
             if (row.reasoningMode === 'disabled') return requiredReasoning !== 'off';
@@ -2630,10 +2739,10 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             setModelRows(rows => rows.map(row => {
               if (!row.reasoningTouched) return row;
               const original = providerModelDraftRow(row.source, row.draftKey);
-              return { ...row, reasoningTouched: false, reasoningMode: original.reasoningMode, reasoningEntries: original.reasoningEntries };
+              return { ...row, manualReasoningTarget: null, reasoningTouched: false, reasoningMode: original.reasoningMode, reasoningEntries: original.reasoningEntries };
             }));
           };
-          const modelIssue = useDefaultCatalog ? null : providerModelIssue(modelValue, isCustomRoute) ?? providerReasoningIssue(modelRows, capabilityFor, false, canRestore);
+          const modelIssue = useDefaultCatalog ? null : providerModelIssue(modelValue, isCustomRoute || bundledCatalog) ?? providerReasoningIssue(modelRows, capabilityFor, false, canRestore);
           const modelFailure = modelIssue?.kind ?? null;
           const customProtocolChoices = target.protocolChoices?.length ? target.protocolChoices : manager.protocolChoices(namespace);
           const protocolRequiresKey = isCustomRoute && protocol === 'google-generative-ai';
@@ -2642,7 +2751,8 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const inheritedRouteApi = namespace ? schema.getPath(namespace.base, [...path, 'api']) : undefined;
           const routeMetaNeedsConfirm = !isNewCustom && unknownCatalogModels.length > 0 && !protocolTouched && Boolean(protocol) && !hasUserRouteApi && inheritedRouteApi === undefined;
           let validationKey = null;
-          if (reasoningRouteChanged) validationKey = 'providerManagerReasoningRouteChanged';
+          if (manualReasoningChanged) validationKey = 'providerManagerReasoningManualChanged';
+          else if (reasoningRouteChanged) validationKey = 'providerManagerReasoningRouteChanged';
           else if (dropsReasoningDefault) validationKey = 'providerManagerReasoningKeepDefault';
           else if (isNewCustom && !validProviderRouteId(routeId)) validationKey = 'providerManagerUiRouteIdInvalid';
           else if (routeTaken) validationKey = 'providerManagerUiRouteIdTaken';
@@ -2664,6 +2774,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const canKey = !keylessNativeAuth && (keyNode !== undefined || credentialReferenceCommittedRef.current);
           const readOnly = !state.writable || state.status !== 'ready' || !liveNamespace;
           const profileDisabled = readOnly || busy || stale || profileCommitted;
+          const selectionBlocked = profileDisabled || discoveryBusy || retentionBusy || hasModelOverrides || nativeReasoningPending || !discoveryBaseline;
           const savedCredential = target.credential?.configured === true;
           const credentialLabel = state.credentialError ? t('providerManagerCredentialUnknown') : t(savedCredential ? 'providerManagerCredentialConfigured' : 'providerManagerCredentialMissing');
           const keyRef = isNewCustom ? (routeId ? `${routeId.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY` : '') : initialKeyRef ?? `${routeId.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`;
@@ -2762,7 +2873,6 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             setModelDraftNotice('providerManagerModelDraftNotice');
             setModelOrderAnnouncement(`${modelRows[from].id || from + 1}: ${t('providerManagerModelPosition')} ${to + 1}`);
           }
-          function modelDraftFromDiscovery(model) { return makeModelDraft(model); }
           function removeModel(index) {
             const row = modelRows[index];
             setModelRows(current => current.filter((_, rowIndex) => rowIndex !== index));
@@ -2779,7 +2889,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             retentionController.current = null;
             setRetentionBusy(false); setRetentionError(false);
             setDiscoveryOpen(false); setDiscoveryBusy(false);
-            setSelectedCandidates(new Set()); setCandidateQuery('');
+            setSelectedCandidates(new Set()); setDiscoveryBaseline(null); setCandidateQuery('');
             setCandidates([]); setDiscoveryCompleted(false); setDiscoveryError(false);
           }
           React.useEffect(() => {
@@ -2790,7 +2900,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             if (discoveryOpen) closeDiscovery();
           }, [namespaceId, routeId, baseURL, protocol, keyDraft, currentRevision, profileDisabled]);
           async function discover() {
-            if (!namespace || discoveryBusy || profileDisabled) return;
+            if (!namespace || discoveryBusy || retentionBusy || profileDisabled) return;
             setDiscoveryOpen(true);
             discoveryController.current?.abort();
             const controller = new AbortController();
@@ -2801,6 +2911,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             setCandidateQuery('');
             setCandidates([]);
             setSelectedCandidates(new Set());
+            setDiscoveryBaseline(null);
             const request = {};
             if (!isNewCustom) request.provider = routeId;
             if (urlText) request.baseURL = urlText;
@@ -2812,7 +2923,15 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               const result = await manager.discoverModels(namespaceId, request, controller.signal);
               if (controller.signal.aborted) return;
               if (result.kind !== 'found') { setDiscoveryError(result.reason ?? true); return; }
-              if (stockCatalog && result.retainModelIds?.length) setRetainedModelIds(result.retainModelIds);
+              const retained = stockCatalog && result.retainModelIds?.length ? result.retainModelIds : null;
+              if (retained) setRetainedModelIds(retained);
+              const sources = useDefaultCatalog
+                ? (catalogChoiceTouched && inheritedSources) || (retained ? retained.map(id => ({ id })) : await readInheritedSources())
+                : null;
+              if (controller.signal.aborted) return;
+              const baseline = useDefaultCatalog ? sources?.map(makeModelDraft) ?? null : modelRows;
+              setDiscoveryBaseline(baseline);
+              setSelectedCandidates(new Set(baseline?.map(row => row.id.trim()).filter(Boolean)));
               setCandidates(dedupeDiscoveredModels(result.models));
               setDiscoveryCompleted({ source: result.source, reason: result.reason, scope: result.scope });
             } catch {
@@ -2821,26 +2940,23 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               if (!controller.signal.aborted) setDiscoveryBusy(false);
             }
           }
-          async function appendSelectedCandidates() {
-            if (profileDisabled || hasModelOverrides || nativeReasoningPending || discoveryBusy || retentionBusy || !discoveryOpen) return;
-            const sources = useDefaultCatalog ? await readInheritedSources() : null;
-            if (useDefaultCatalog && !sources) return;
-            const currentIds = new Set((sources ?? modelRows).map(row => row.id.trim()).filter(Boolean));
-            const chosen = candidates.filter(model => selectedCandidates.has(model.id) && !currentIds.has(model.id));
-            if (!chosen.length) return;
-            const inheritedBase = sources?.map(makeModelDraft);
-            const added = chosen.map(modelDraftFromDiscovery);
-            setModelRows(current => [...(inheritedBase ?? current), ...added]);
+          function applyDiscoverySelection() {
+            if (!discoveryOpen || selectionBlocked || !selectionChanged || selectedCandidateCount === 0) return;
+            const currentIds = new Set(discoveryBaseline.map(row => row.id.trim()));
+            // Keep existing draft data and order, including an unfinished manual row.
+            const kept = discoveryBaseline.filter(row => !row.id.trim() || selectedCandidates.has(row.id.trim()));
+            const added = candidates.filter(model => selectedCandidates.has(model.id) && !currentIds.has(model.id)).map(makeModelDraft);
+            const next = [...kept, ...added];
+            const draftKeys = new Set(next.map(row => row.draftKey));
+            setExpandedModels(current => new Set([...current].filter(key => draftKeys.has(key))));
+            setModelRows(next);
+            setModelQuery('');
+            if (added.length) revealModel(added[0]);
             setModelDraftNotice('providerManagerModelDraftNotice');
-            setCandidateQuery('');
-            revealModel(added[0]);
             setModelsTouched(true);
             setUseDefaultCatalog(false);
-            setCandidates([]);
-            setSelectedCandidates(new Set());
-            setDiscoveryCompleted(false);
-            setDiscoveryOpen(false);
             setFormError(null);
+            closeDiscovery();
           }
           function addFieldOperation(ops, field, nextValue, touched) {
             if (!touched || !namespace || path.length === 0) return;
@@ -2920,7 +3036,19 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                 const addedIds = bundledCatalog && !hasModelOverrides ? addedProviderModelIds(ops, [...path, 'models'], priorModels) : [];
                 const catalogTarget = addedIds.length ? { provider: routeId, modelIds: addedIds } : undefined;
                 const revision = openedRevision.current;
-                const write = () => manager.writeSettings(namespaceId, ops, revision, catalogTarget);
+                const write = async () => {
+                  // Run after any catalog preparation so installed/injected metadata wins.
+                  const stockEffort = catalogRouteUnchanged && AUTO_EFFORT_ROUTES.includes(routeId) && !baseTouched
+                    && (routeId !== 'openai-codex' || openedProfile.apiKeyEnv === undefined && !typedKey)
+                    && !ops.some(op => op.path.length === path.length + 1 && ['api', 'baseURL', 'headers'].includes(op.path.at(-1)));
+                  const allowAdaptive = routeId === 'anthropic' && modelNode !== undefined
+                    && schema.nodeAtPath(modelNode, ['0', 'compat', 'forceAdaptiveThinking'])?.type === 'boolean';
+                  const writeOps = stockEffort && addedIds.length
+                    ? await withModelEffortDefaults(ops, [...path, 'models'], addedIds, modelRows, reasoningSchema, requiredReasoning,
+                      () => manager.readModelEffortDefaults(routeId), allowAdaptive)
+                    : ops;
+                  return manager.writeSettings(namespaceId, writeOps, revision, catalogTarget);
+                };
                 const result = canPrepareCatalog && addedIds.length
                   ? await writeProviderWithCatalog(write, manager.prepareModels, routeId, addedIds, retainedModelIds)
                   : await write();
@@ -3018,8 +3146,8 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                  retryMode !== 'inherit' && !retryBranches.some(entry => entry.mode === retryMode) ? h('option', { value: retryMode, disabled: true }, t('providerManagerRetryCurrent')) : null)) : null,
              retryMode === 'always' || retryMode === 'inherit' && inheritedRetryMode === 'always' ? h('p', { className: 'pq-manager-note' }, t('providerManagerRetryAlwaysHint')) : null,
             !isCustomRoute && typeof target.entry.defaultBaseURL === 'string' && !baseURL ? h('p', { className: 'pq-manager-note' }, t('providerManagerAdvanced')) : null),
-            reasoningRouteChanged || dropsReasoningDefault ? h('div', { className: 'pq-manager-error', role: 'alert' },
-               h('p', null, reasoningRouteChanged ? t('providerManagerReasoningRouteChanged') : `${t('providerManagerReasoningKeepDefault')} · ${requiredReasoning}`),
+            manualReasoningChanged || reasoningRouteChanged || dropsReasoningDefault ? h('div', { className: 'pq-manager-error', role: 'alert' },
+               h('p', null, manualReasoningChanged ? t('providerManagerReasoningManualChanged') : reasoningRouteChanged ? t('providerManagerReasoningRouteChanged') : `${t('providerManagerReasoningKeepDefault')} · ${requiredReasoning}`),
                h('button', { type: 'button', className: 'pq-button', disabled: editorDisabled, onClick: clearReasoningDrafts }, t('providerManagerReasoningDiscard'))) : null,
              reasoningLoads === 'unavailable' ? h('div', { className: 'pq-manager-note', role: 'status' }, t('providerManagerReasoningReadOnly'), ' ',
                h('button', { type: 'button', className: 'pq-button', disabled: busy, onClick: () => setReasoningRetry(value => value + 1) }, t('providerManagerRetryDiscovery'))) : null,
@@ -3104,7 +3232,9 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                            const modalities = event.target.checked ? [...new Set([...row.modalities, modality])] : row.modalities.filter(value => value !== modality);
                            updateModel(index, { modalities, inputTouched: true });
                          } }), h('span', null, t(`providerManagerUiInput${modality[0].toUpperCase()}${modality.slice(1)}`))))),
-                      reasoningSchema ? h(ProviderModelReasoning, { row, metadata: metadataFor(row.id), capability: capabilityFor(row), canRestore: canRestore(row), helpId: `${advancedId}-reasoning-help`, fieldRef, invalid, describedBy, onChange: values => updateModel(index, values) }) : null));
+                      reasoningSchema ? h(ProviderModelReasoning, { row, metadata: metadataFor(row.id), capability: capabilityFor(row), canRestore: canRestore(row), helpId: `${advancedId}-reasoning-help`, fieldRef, invalid, describedBy, onChange: values => {
+                        if (!manualTargetChanged(row)) updateModel(index, { ...values, manualReasoningTarget: manualTargetFor(row) });
+                      } }) : null));
                })) : h('p', { className: 'pq-manager-note', role: 'status' }, modelQuery ? t('providerManagerModelSearchEmpty') : useDefaultCatalog ? t('providerManagerUiDefaultCatalogNote') : t('providerManagerUiNoModelsYet')),
                modelDraftNotice ? h('p', { className: 'pq-manager-note', role: 'status' }, t(modelDraftNotice)) : null,
                modelOrderAnnouncement ? h('p', { className: 'pq-sr-only', role: 'status' }, modelOrderAnnouncement) : null,
@@ -3124,25 +3254,27 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                 h('label', { className: 'pq-manager-filter' }, h('span', { className: 'pq-sr-only' }, t('providerManagerCandidateSearch')),
                   h('input', { ref: candidateSearchRef, type: 'search', value: candidateQuery, maxLength: 200, autoComplete: 'off', disabled: discoveryBusy, placeholder: t('providerManagerCandidateSearch'), onChange: event => setCandidateQuery(event.target.value.slice(0, 200)) })),
                 h('div', { className: 'pq-model-dialog-selection' },
-                  h('label', { className: 'pq-manager-check' }, h('input', { type: 'checkbox', ref: element => { if (element) element.indeterminate = someVisibleSelected && !allVisibleSelected; }, checked: allVisibleSelected, disabled: profileDisabled || discoveryBusy || !visibleSelectableCandidates.length,
-                    onChange: event => { const selected = event.target.checked; setSelectedCandidates(current => selectVisibleProviderCandidates(current, visibleCandidates.map(({ row }) => row), addedModelIds, selected)); } }), h('span', null, t('providerManagerSelectVisible'))),
-                  h('span', { className: 'pq-manager-note', role: 'status', 'aria-live': 'polite' }, `${visibleCandidates.length} / ${candidates.length} · ${t('providerManagerCandidatesSelected')} ${selectedCandidateCount}`))),
+                  h('label', { className: 'pq-manager-check' }, h('input', { type: 'checkbox', ref: element => { if (element) element.indeterminate = someVisibleSelected && !allVisibleSelected; }, checked: allVisibleSelected, disabled: selectionBlocked || !visibleCandidates.length,
+                    onChange: event => { const checked = event.target.checked; setSelectedCandidates(current => selectVisibleProviderCandidates(current, visibleCandidates.map(({ row }) => row), checked)); } }), h('span', null, t('providerManagerDiscoverySelectAll'))),
+                  h('span', { className: 'pq-manager-note', role: 'status', 'aria-live': 'polite' }, `${visibleCandidates.length} / ${discoveryChoices.length} · ${t('providerManagerCandidatesSelected')} ${selectedCandidateCount}`))),
               h('div', { className: 'pq-model-dialog-body', 'aria-busy': discoveryBusy },
                 profileDisabled ? h('p', { className: 'pq-manager-alert', role: 'status' }, t(stale ? 'providerManagerChanged' : 'providerManagerReadOnly')) : null,
                 discoveryCompleted?.source ? h('p', { className: 'pq-manager-note', role: 'status' }, t(PROVIDER_DISCOVERY_SOURCE[discoveryCompleted.source]), discoveryCompleted.scope ? ` · ${t(PROVIDER_DISCOVERY_SCOPE[discoveryCompleted.scope])}` : null, discoveryCompleted.reason ? ` · ${t(PROVIDER_DISCOVERY_FALLBACK[discoveryCompleted.reason])}` : null) : null,
+                discoveryCompleted?.source === 'live' && !candidates.length ? h('p', { className: 'pq-manager-note', role: 'status' }, t('providerManagerDiscoveryEmptyLive')) : null,
                 discoveryBusy ? h('p', { className: 'pq-manager-note', role: 'status' }, t('providerManagerUiDiscovering')) : discoveryError ? h('div', { className: 'pq-manager-error', role: 'alert' }, h('p', null, t(PROVIDER_DISCOVERY_ERROR[discoveryError] ?? 'providerManagerUiDiscoveryFailed')),
-                  h('button', { type: 'button', className: 'pq-button', disabled: profileDisabled, onClick: () => { void discover(); } }, t('providerManagerRetryDiscovery'))) : !candidates.length ? h('p', { className: 'pq-manager-note', role: 'status' }, (discoveryCompleted?.source === 'live' ? t('providerManagerDiscoveryEmptyLive') : t(discoveryCompleted ? 'providerManagerUiDiscoveryNone' : 'providerManagerUiDiscoveryHelp'))) : !visibleCandidates.length ? h('p', { className: 'pq-manager-note', role: 'status' }, t('providerManagerModelSearchEmpty')) :
-                  h('div', { className: 'pq-manager-candidate-list pq-model-dialog-candidates' }, ...visibleCandidates.map(({ row: model }) => {
-                    const alreadyAdded = addedModelIds.has(model.id);
-                    return h('label', { key: model.id, className: 'pq-manager-candidate' },
-                      h('input', { type: 'checkbox', checked: alreadyAdded || selectedCandidates.has(model.id), disabled: alreadyAdded || profileDisabled || discoveryBusy, onChange: event => {
-                        setSelectedCandidates(current => { const next = new Set(current); if (event.target.checked) next.add(model.id); else next.delete(model.id); return next; });
-                      } }), h('span', null, h('code', null, model.id), model.name ? h('span', null, model.name) : null, alreadyAdded ? h('small', null, t('providerManagerConfigured')) : null));
-                  }))),
+                  h('button', { type: 'button', className: 'pq-button', disabled: profileDisabled, onClick: () => { void discover(); } }, t('providerManagerRetryDiscovery'))) : !discoveryChoices.length ? (discoveryCompleted?.source === 'live' ? null : h('p', { className: 'pq-manager-note', role: 'status' }, t(discoveryCompleted ? 'providerManagerUiDiscoveryNone' : 'providerManagerUiDiscoveryHelp'))) : !visibleCandidates.length ? h('p', { className: 'pq-manager-note', role: 'status' }, t('providerManagerModelSearchEmpty')) :
+                  h('div', { className: 'pq-manager-candidate-list pq-model-dialog-candidates' }, ...visibleCandidates.map(({ row: model }) =>
+                    h('label', { key: model.id, className: 'pq-manager-candidate' },
+                      h('input', { type: 'checkbox', checked: selectedCandidates.has(model.id), disabled: selectionBlocked, onChange: event => {
+                        const checked = event.target.checked;
+                        setSelectedCandidates(current => selectVisibleProviderCandidates(current, [model], checked));
+                      } }), h('span', null, h('code', null, model.id), model.name ? h('span', null, model.name) : null,
+                        model.existing ? h('small', null, t(useDefaultCatalog ? 'providerManagerDiscoveryInherited' : 'providerManagerDiscoveryInDraft'), !model.discovered ? ` · ${t('providerManagerDiscoveryNotReturned')}` : null) : null))))),
               h('footer', { className: 'pq-model-dialog-footer' }, h('p', { className: 'pq-manager-note' }, t('providerManagerDiscoveryDraftHint')),
-                hasModelOverrides ? h('p', { className: 'pq-manager-note' }, t('providerManagerModelOverridesBlock')) : null, retentionNotice,
+                hasModelOverrides ? h('p', { className: 'pq-manager-note', role: 'status' }, t('providerManagerModelOverridesBlock')) : null, retentionNotice,
+                !selectionBlocked && selectionChanged && selectedCandidateCount === 0 ? h('p', { className: 'pq-manager-note', role: 'status' }, t('providerManagerUiNoSelected')) : null,
                 h('div', { className: 'pq-manager-actions' }, h('button', { type: 'button', className: 'pq-button', onClick: closeDiscovery }, t('providerManagerCancel')),
-                  h('button', { type: 'button', className: 'pq-button pq-manager-primary', disabled: profileDisabled || discoveryBusy || retentionBusy || hasModelOverrides || nativeReasoningPending || selectedCandidateCount === 0, onClick: () => { void appendSelectedCandidates(); } }, `${t('providerManagerUiAddSelected')} (${selectedCandidateCount})`)))) : null);
+                  h('button', { type: 'button', className: 'pq-button pq-manager-primary', disabled: selectionBlocked || !selectionChanged || selectedCandidateCount === 0, onClick: applyDiscoverySelection }, t('providerManagerDiscoveryApply'))))) : null);
         }
         function ProviderSettings({ rows, loading, error, colorThresholds, navigationRef }) {
           React.useSyncExternalStore(callback => ctx.locale.subscribe(callback), () => ctx.locale.getSnapshot());

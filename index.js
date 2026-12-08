@@ -14,6 +14,7 @@ import { createGatewaySync, validateGatewaySyncConfig } from './src/gateway-sync
 import { createGatewaySyncStorage } from './src/gateway-sync-storage.js';
 import { createCatalogInjector } from './src/pi-ai-catalog.js';
 import { createModelReasoningDirectory } from './src/model-reasoning-directory.js';
+import { EFFORT_DEFAULT_ROUTES, readModelEffortDefaults } from './src/model-effort-defaults.js';
 import { createPiAiRefresh } from './src/pi-ai-refresh.js';
 import { ROUTE_ID } from './src/gateway-catalog.js';
 
@@ -89,14 +90,15 @@ export function apply(ctx, config = {}) {
     const rows = (await ctx.llm.listConfigurableProviders()).filter(row => row?.provider === provider && row.settingsNs === 'llm-pi-ai');
     return rows.length === 1 ? rows[0] : undefined;
   };
-  const readStockRoute = async (provider, signal) => {
+  const readStockProfile = async (provider, signal) => {
     const route = await stockDirectoryEntry(provider);
     const docs = (await ctx.settings.describe({ redactSecrets: true })).filter(row => row?.ns === 'llm-pi-ai');
     signal.throwIfAborted();
     const profile = docs[0]?.value?.providers?.[provider];
     return docs.length === 1 && stockCatalogProfile(route, profile)
-      && (provider !== 'openai-codex' || profile?.apiKeyEnv === undefined);
+      && (provider !== 'openai-codex' || profile?.apiKeyEnv === undefined) ? { profile } : null;
   };
+  const readStockRoute = async (provider, signal) => Boolean(await readStockProfile(provider, signal));
   const refreshPiAi = createPiAiRefresh({ ctx, installation });
   const gatewayStorage = createGatewaySyncStorage(ctx);
   const legacyGateway = validateGatewaySyncConfig(config.gatewaySync);
@@ -161,9 +163,9 @@ export function apply(ctx, config = {}) {
   const catalogJson = (value, status = 200) => Response.json(value, {
     status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
   });
-  const readModelReasoning = createModelReasoningDirectory({
-    llm: ctx.llm, settings: ctx.settings, installation, runtimeVersion: resolveDshRuntimeVersion({ installation }),
-  });
+  const runtimeVersion = resolveDshRuntimeVersion({ installation });
+  const readModelReasoning = createModelReasoningDirectory({ llm: ctx.llm, settings: ctx.settings, installation, runtimeVersion });
+  const effortCatalogs = new Map(EFFORT_DEFAULT_ROUTES.map(route => [route, createCatalogInjector({ installation, route })]));
   let activeReasoningReads = 0;
   ctx.effect(() => ctx.connection.fetch.register({
     path: '/api/provider-quota-model-reasoning', methods: ['GET'], requestBody: 'buffered',
@@ -172,13 +174,18 @@ export function apply(ctx, config = {}) {
       if (!sameOriginOAuthRequest(request)) return catalogJson({ error: 'forbidden' }, 403);
       const params = new URL(request.url).searchParams;
       const provider = params.get('provider');
-      if (params.size !== 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(provider ?? '')) return catalogJson({ error: 'invalid-request' }, 400);
+      const effortDefaults = effortCatalogs.has(provider) && params.get('view') === 'effort-defaults';
+      if (params.getAll('provider').length !== 1 || params.size !== (effortDefaults ? 2 : 1)
+          || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(provider ?? '')) return catalogJson({ error: 'invalid-request' }, 400);
       if (activeReasoningReads >= 4) return catalogJson({ error: 'busy' }, 429);
       activeReasoningReads++;
       const signal = AbortSignal.any([request.signal, catalogLifetime.signal, AbortSignal.timeout(1500)]);
       let stop;
       // Count unfinished native calls even once their HTTP response times out.
-      const work = (async () => readModelReasoning(provider, signal))().finally(() => { activeReasoningReads--; });
+      const work = (async () => effortDefaults
+        ? { defaults: await readModelEffortDefaults({ provider, runtimeVersion, readStockProfile,
+          loadCatalog: route => effortCatalogs.get(route).load(), signal }) }
+        : readModelReasoning(provider, signal))().finally(() => { activeReasoningReads--; });
       try {
         const deadline = new Promise((_, reject) => {
           stop = () => reject(new Error('catalog-unavailable'));

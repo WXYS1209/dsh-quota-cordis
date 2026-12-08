@@ -6,7 +6,8 @@ import vm from 'node:vm';
 const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
 const pure = source.split('// BEGIN PURE LAYOUT')[1]?.split('// END PURE LAYOUT')[0];
 assert.ok(pure);
-const { requestProviderReasoningModels, providerReasoningCapabilities, verifiedModelReasoningCapability, providerReasoningIssue, providerModelDraftRow, providerModelDraftValue } = vm.runInNewContext(`${pure}\n({requestProviderReasoningModels,providerReasoningCapabilities,verifiedModelReasoningCapability,providerReasoningIssue,providerModelDraftRow,providerModelDraftValue})`, { URL });
+const { requestProviderReasoningModels, providerReasoningCapabilities, verifiedModelReasoningCapability, manualModelReasoningCapability, manualReasoningTarget, providerReasoningIssue, providerModelDraftRow, providerModelDraftValue } = vm.runInNewContext(`${pure}\n({requestProviderReasoningModels,providerReasoningCapabilities,verifiedModelReasoningCapability,manualModelReasoningCapability,manualReasoningTarget,providerReasoningIssue,providerModelDraftRow,providerModelDraftValue})`, { URL });
+const { withModelEffortDefaults, requestModelEffortDefaults } = vm.runInNewContext(pure + '\n({ withModelEffortDefaults, requestModelEffortDefaults })', { URL, URLSearchParams });
 const normalize = value => JSON.parse(JSON.stringify(value));
 const literal = value => ({ type: 'const', value });
 const union = (...list) => ({ type: 'union', list });
@@ -19,6 +20,59 @@ const capability = providerReasoningCapabilities(schema);
 const sample = {
   id: 'model', name: 'Original', input: ['text'], reasoningEfforts: { off: null, high: 'custom-wire' }, compat: { keep: true },
 };
+
+test('Codex save fills only new untouched rows; no Off, ultra or extra write', async () => {
+  const modelPath = ['providers', 'openai-codex', 'models'];
+  const names = ['gpt-6.2-sol', 'disabled', 'mapped', 'inherit-selected', 'already-saved', 'gpt-6.2-sol-alias'];
+  const rows = names.map((id, index) => providerModelDraftRow({ id }, String(index)));
+  rows[3].reasoningTouched = true;
+  const values = names.map(id => ({ id }));
+  values[1].reasoningEfforts = false;
+  values[2].reasoningEfforts = { high: 'high' };
+  const added = names.filter(id => id !== 'already-saved');
+  const ops = [{ op: 'set', path: modelPath, value: values }, { op: 'set', path: ['unrelated'], value: true }];
+  const data = names.slice(0, -1).map(id => ({ id, levels: ['off', 'low', 'high', 'ultra'] }));
+  const enriched = await withModelEffortDefaults(ops, modelPath, added, rows, capability, 'high', async () => data);
+  assert.deepEqual(normalize(enriched[0].value[0]), { id: 'gpt-6.2-sol', reasoningEfforts: { low: 'low', high: 'high' } });
+  for (const [i, model] of values.entries()) if (i !== 0) assert.equal(enriched[0].value[i], model);
+  assert.equal(enriched[1], ops[1]);
+  assert.equal(Object.hasOwn(values[0], 'reasoningEfforts'), false);
+  assert.equal(await withModelEffortDefaults(ops, modelPath, added, rows, capability, 'off', async () => data), ops);
+  assert.equal(await withModelEffortDefaults(ops, modelPath, added, rows, capability, undefined, async () => { throw Error('unavailable'); }), ops);
+  assert.equal(await withModelEffortDefaults(ops, modelPath, added, rows, capability, undefined, async () => [data[0], data[0]]), ops);
+  assert.equal(await withModelEffortDefaults(ops, modelPath, [], rows, capability, undefined, () => assert.fail('unexpected lookup')), ops);
+});
+
+test('effort default lookup fetches only local fixed metadata and falls back on failure', async () => {
+  const signal = new AbortController().signal;
+  const data = [{ id: 'gpt-6.2-sol', levels: ['low'] }];
+  const lookup = await requestModelEffortDefaults('https://quota.test/', async (url, init) => {
+    assert.equal(url.href, 'https://quota.test/api/provider-quota-model-reasoning?provider=anthropic&view=effort-defaults');
+    assert.equal(init.method, 'GET');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.signal, signal);
+    return { ok: true, json: async () => ({ defaults: data }) };
+  }, 'anthropic', signal);
+  assert.equal(lookup, data);
+  assert.deepEqual(normalize(await requestModelEffortDefaults('https://quota.test/', async () => ({ ok: false }), 'xai', signal)), []);
+  assert.deepEqual(normalize(await requestModelEffortDefaults('https://quota.test/', () => assert.fail('unexpected fetch'), 'custom', signal)), []);
+});
+
+test('Anthropic defaults only enable adaptive thinking when the schema permits it and the user has not disabled it', async () => {
+  const path = ['providers', 'anthropic', 'models'];
+  const id = 'claude-fable-5-2';
+  const models = [{ id, compat: { allowEmptySignature: true } }];
+  const ops = [{ op: 'set', path, value: models }];
+  const rows = models.map((model, i) => providerModelDraftRow(model, String(i)));
+  const load = async () => [{ id, levels: ['off', 'low', 'high', 'max'], adaptiveThinking: true }];
+  assert.equal(await withModelEffortDefaults(ops, path, [id], rows, capability, undefined, load), ops);
+  const saved = await withModelEffortDefaults(ops, path, [id], rows, capability, 'max', load, true);
+  assert.deepEqual(normalize(saved[0].value[0]), { id, compat: { allowEmptySignature: true, forceAdaptiveThinking: true },
+    reasoningEfforts: { low: 'low', high: 'high', max: 'max' } });
+  assert.deepEqual(models[0].compat, { allowEmptySignature: true });
+  models[0].compat.forceAdaptiveThinking = false;
+  assert.equal(await withModelEffortDefaults(ops, path, [id], rows, capability, undefined, load, true), ops);
+});
 
 test('requires the installed reasoning union and finite literal key dictionary', () => {
   assert.deepEqual(normalize(capability), { levels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], levelsOnly: false, allowBlankOff: true });
@@ -37,9 +91,9 @@ test('the reasoning metadata read is route-scoped, safe and rejects unavailable 
   const calls = [];
   const signal = new AbortController().signal;
   const base = 'http://localhost/app/';
-  const models = await requestProviderReasoningModels(base, async (url, options) => {
+  const { models, catalogIds, catalogProtocol } = await requestProviderReasoningModels(base, async (url, options) => {
     calls.push([String(url), options]);
-    return { ok: true, json: async () => ({ models: [
+    return { ok: true, json: async () => ({ catalogIds: ['vendor/model'], catalogProtocol: 'openai-responses', models: [
       { id: 'vendor/model', ...verifiedMetadata(['high', 'high'], { wireMode: 'mapped', reasoningLevelMap: { high: 'provider-high', off: null, low: '\u001b', medium: 1 } }), privatePayload: 'not model metadata' },
       { id: 'unconfirmed', ...verifiedMetadata(['high'], { status: 'unknown' }) },
       null,
@@ -50,6 +104,8 @@ test('the reasoning metadata read is route-scoped, safe and rejects unavailable 
   assert.equal(url, `${base}api/provider-quota-model-reasoning?provider=openrouter`);
   assert.equal(requestSignal, signal);
   assert.deepEqual(normalize(options), { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' } });
+  assert.deepEqual([...catalogIds], ['vendor/model']);
+  assert.equal(catalogProtocol, 'openai-responses');
   const confirmed = models.get('vendor/model');
   assert.deepEqual(normalize(confirmed.levels), ['high']);
   assert.deepEqual(normalize(confirmed.reasoningLevelMap), { high: 'provider-high', off: null });
@@ -167,6 +223,62 @@ test('an explicitly selected Gemini protocol obeys the installed client wire-lev
   const oldMapping = { ...row, reasoningTouched: false, reasoningEntries: { off: null, high: 'highest' } };
   assert.equal(providerReasoningIssue([oldMapping], gemini), null);
   assert.deepEqual(normalize(providerReasoningIssue([oldMapping], gemini, true)), { kind: 'reasoning', index: 0, field: 'reasoningEfforts' });
+});
+
+const outside = {
+  id: 'vendor/new', namespace: 'llm-pi-ai', declared: false, inheritedIds: new Set(), allowCatalogApi: true,
+  catalog: { catalogIds: new Set(['vendor/known']), catalogProtocol: 'openai-codex-responses' },
+};
+
+test('manual declaration requires an unlisted ID and a known effort transport', () => {
+  const manual = manualModelReasoningCapability(capability, outside);
+  assert.deepEqual(normalize(manual), { manual: true, api: 'openai-codex-responses', levels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'], levelsOnly: false });
+  for (const override of [{ id: '' }, { id: 'vendor/known' }, { inheritedIds: new Set(['vendor/new']) },
+    { catalog: null }, { allowCatalogApi: false }, { catalog: { ...outside.catalog, catalogProtocol: null } },
+    { explicitApi: 'anthropic-messages' }, { explicitApi: 'openai-completions' }, { namespace: 'other' }]) {
+    assert.equal(manualModelReasoningCapability(capability, { ...outside, ...override }), null);
+  }
+  assert.deepEqual(normalize(manualModelReasoningCapability(providerReasoningCapabilities(shape(['off', 'high'])), {
+    ...outside, declared: true, catalog: null, explicitApi: 'openai-responses',
+  }).levels), ['high']);
+  assert.ok(manualModelReasoningCapability(capability, { ...outside, explicitApi: 'openai-completions',
+    compat: { thinkingFormat: 'deepseek', supportsReasoningEffort: true },
+  }));
+  const stamp = manualReasoningTarget('codex', 'https://example.invalid', manual, outside.id);
+  assert.equal(stamp, manualReasoningTarget('codex', 'https://example.invalid', manual, ' vendor/new '));
+  for (const next of [
+    manualReasoningTarget('other', 'https://example.invalid', manual, outside.id),
+    manualReasoningTarget('codex', 'https://other.invalid', manual, outside.id),
+    manualReasoningTarget('codex', 'https://example.invalid', { ...manual, api: 'openai-responses' }, outside.id),
+    manualReasoningTarget('codex', 'https://example.invalid', manual, 'vendor/other'),
+    manualReasoningTarget('codex', 'https://example.invalid', null, outside.id),
+  ]) assert.notEqual(next, stamp);
+});
+
+test('the manual panel starts empty and saves selected non-Off levels on a new model row', () => {
+  const panel = source.split('function ProviderModelReasoning(')[1].split('function ProviderQuotaNavIcon(')[0];
+  const render = vm.runInNewContext(pure + '\n(function ProviderModelReasoning(' + panel + ')', {
+    React: { Fragment: 'fragment' }, t: key => key, h: (tag, props, ...children) => ({ tag, props, children }),
+  });
+  const walk = item => !item?.tag ? [] : [item, ...item.children.flatMap(walk)];
+  const manual = manualModelReasoningCapability(capability, outside);
+  let row = { ...providerModelDraftRow({}, 'new'), id: outside.id };
+  const props = () => ({ row, capability: manual, metadata: { effectiveLevels: ['off', 'high'] }, onChange: values => { row = { ...row, ...values }; } });
+  const mode = walk(render(props())).find(x => x.tag === 'select');
+  assert.ok(mode.children.some(x => x.children.includes('providerManagerReasoningManual')));
+  mode.props.onChange({ target: { value: 'custom' } });
+  assert.deepEqual(normalize(row.reasoningEntries), {});
+  assert.ok(providerReasoningIssue([row], manual));
+  const controls = walk(render(props()));
+  assert.ok(!controls.some(x => x.children.includes('off')));
+  controls.find(x => x.tag === 'label' && x.children.some(y => y?.children?.includes('high')))
+    .children[0].props.onChange({ target: { checked: true } });
+  assert.equal(providerReasoningIssue([row], manual), null);
+  assert.deepEqual(normalize(providerModelDraftValue(row)), { id: outside.id, reasoningEfforts: { high: 'high' } });
+  for (const entries of [{ high: 'none' }, { high: '' }, { high: 'invented' }, { off: null, high: 'high' }, { off: 'low', high: 'high' }]) {
+    assert.ok(providerReasoningIssue([{ ...row, reasoningEntries: entries }], manual));
+  }
+  assert.equal(providerReasoningIssue([{ ...row, reasoningEntries: { minimal: 'low' } }], manual), null);
 });
 
 test('reasoning UI shows effective levels, keeps unverified models read-only and folds wire aliases', () => {

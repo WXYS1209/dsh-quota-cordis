@@ -986,7 +986,7 @@ test('provider manager separates settings from credentials and preserves drafts 
   assert.ok(editor.includes("typeof currentProfile.apiKeyEnv === 'string' && currentProfile.apiKeyEnv.trim().length"));
   assert.ok(editor.includes('if (typedKey) credentialReferenceCommittedRef.current = true'));
   assert.ok(editor.includes('!canKey && (keylessNativeAuth || !credentialReferenceCommittedRef.current)'));
-  assert.ok(editor.includes('manager.writeSettings(namespaceId, ops, revision, catalogTarget)'));
+  assert.ok(editor.includes('manager.writeSettings(namespaceId, writeOps, revision, catalogTarget)'));
   assert.ok(editor.includes("setFormError('providerManagerConflict')"));
   assert.ok(editor.includes("result.kind === 'catalog-missing' ? (canPrepareCatalog ? 'providerManagerSaveCatalogRetry' : 'providerManagerSaveRejectedCatalog')"));
   assert.equal(/formErrorDetail|result\.message|providerManagerSaveRejectedDetail/.test(editor), false);
@@ -1059,20 +1059,19 @@ test('inherited catalog previews cannot masquerade as the retained custom draft 
   assert.ok(editor.includes("schema.getPath(namespace.base, [...path, 'models'])"));
   assert.ok(editor.includes('useDefaultCatalog ? (inheritedSources ?? []).map'));
   assert.ok(editor.includes('providerModelDraftRow(model, `inherited-${index}`)'));
-  assert.ok(editor.includes('new Set(shownModelRows.map(row => row.id.trim())'));
-  assert.ok(editor.includes('new Set((sources ?? modelRows).map'));
-  assert.ok(editor.includes('const inheritedBase = sources?.map(makeModelDraft)'));
-  assert.ok(editor.includes('setModelRows(current => [...(inheritedBase ?? current), ...added])'));
+  assert.ok(editor.includes('const baseline = useDefaultCatalog ? sources?.map(makeModelDraft) ?? null : modelRows'));
+  assert.ok(editor.includes('const kept = discoveryBaseline.filter(row => !row.id.trim() || selectedCandidates.has(row.id.trim()))'));
+  assert.ok(editor.includes('const next = [...kept, ...added]'));
   assert.ok(editor.includes('const disabled = editorDisabled || useDefaultCatalog'));
   assert.ok(editor.includes('const nextModels = useDefaultCatalog ? undefined : modelValue'));
   assert.ok(editor.includes("setModelDraftNotice('providerManagerModelDraftNotice')"));
-  assert.ok(editor.includes('manager.writeSettings(namespaceId, ops, revision, catalogTarget)'));
+  assert.ok(editor.includes('manager.writeSettings(namespaceId, writeOps, revision, catalogTarget)'));
   assert.ok(editor.includes('manager.storeCredential(keyRef, typedKey)'));
 });
 
 test('reasoning uses exact-row evidence and the stock write path stays separate from structural catalog changes', () => {
   assert.match(editor, /const metadataFor = id => reasoningModels\?\.get\(id\)/);
-  assert.match(editor, /const capabilityFor = row => !endpointChanged && !protocolChanged && !isNewCustom && row\.id === row\.source\.id/);
+  assert.match(editor, /const verifiedCapabilityFor = row => !endpointChanged && !protocolChanged && !isNewCustom && row\.id === row\.source\.id/);
   assert.match(editor, /providerReasoningIssue\(modelRows, capabilityFor, false, canRestore\)/);
   assert.match(editor, /providerReasoningIssue\(nativeReasoningRows, nativeCapabilityFor, false, nativeCanRestore\)/);
   assert.match(editor, /catalogRouteUnchanged && openedUsesNative && useDefaultCatalog && !catalogChoiceTouched/);
@@ -1086,13 +1085,13 @@ test('reasoning uses exact-row evidence and the stock write path stays separate 
   assert.doesNotMatch(stockPanel, /\b(?:setModelRows|updateModel|customizeCatalog)\(/);
 });
 
-test('discovery search preserves explicit selection and only joins selected unadded models to the draft', () => {
-  assert.ok(editor.includes('filterProviderModelDraftRows(candidates, candidateQuery)'));
+test('discovery search preserves explicit selection and applies only eligible checked models to the draft', () => {
+  assert.ok(editor.includes('filterProviderModelDraftRows(discoveryChoices, candidateQuery)'));
   assert.ok(editor.includes('visibleCandidates.map(({ row: model })'));
-  assert.ok(editor.includes('selectedCandidates.has(model.id) && !addedModelIds.has(model.id)'));
+  assert.ok(editor.includes('model.existing !== selectedCandidates.has(model.id)'));
   assert.ok(editor.includes('candidates.filter(model => selectedCandidates.has(model.id) && !currentIds.has(model.id))'));
   assert.ok(editor.includes('onChange: event => setCandidateQuery(event.target.value.slice(0, 200))'));
-  assert.match(editor, /disabled: [^\n]+hasModelOverrides[^\n]+nativeReasoningPending[^\n]+selectedCandidateCount === 0/);
+  assert.match(editor, /disabled: selectionBlocked \|\| !selectionChanged \|\| selectedCandidateCount === 0/);
   assert.ok(source.includes("providerManagerNativeAuthShort: '原生账户授权'"));
   assert.ok(source.includes("providerManagerNativeAuthShort: 'Native account authorization'"));
 });

@@ -8,6 +8,9 @@ All notable changes are documented here. Release dates from 0.7.3 use Asia/Shang
 - When navigation inside Quota+ would discard an unsaved Models draft, show a single confirmation. Block that navigation while a write is in progress.
 - Put native Codex OAuth sign-in on the built-in `openai-codex` card under **Quota+ → Models → OpenAI**. Keep the organization billing Admin key in **Quota+ → Quotas → OpenAI**, separate from inference credentials.
 - Show reasoning levels per model, make confirmed choices editable, and keep wire mappings under Advanced. Restore inherited settings or write an isolated model override without replacing a default catalog.
+- Let users declare levels when adding an out-of-catalog model on supported reasoning-effort transports, without assuming what the model supports or offering Off.
+- On supported Desktop installs, fill missing reasoning levels for known new models on stock Codex, OpenAI, Anthropic and xAI routes in the same save. Keep installed catalog inheritance and manual settings first; never add Off or Ultra.
+- Let users check or uncheck models directly in discovery, including inherited defaults. Keep current models selected unless explicitly unchecked, and apply changes to the draft before saving.
 
 ## 0.8.0 — 2026-12-04
 

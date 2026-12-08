@@ -5,44 +5,60 @@ import vm from 'node:vm';
 
 const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
 const pure = source.split('// BEGIN PURE LAYOUT')[1].split('// END PURE LAYOUT')[0];
-const { selectVisibleProviderCandidates, dedupeDiscoveredModels } = vm.runInNewContext(`${pure}\n({selectVisibleProviderCandidates,dedupeDiscoveredModels})`, { URL });
+const { selectVisibleProviderCandidates, providerDiscoveryChoices, dedupeDiscoveredModels } = vm.runInNewContext(`${pure}\n({selectVisibleProviderCandidates,providerDiscoveryChoices,dedupeDiscoveredModels})`, { URL });
 const editor = source.split('function ProviderManagerEditor(')[1].split('function ProviderSettings(')[0];
 const help = source.split('function ProviderKeyHelp(')[1].split('function ProviderDiscoveryDialog(')[0];
 const dialog = source.split('function ProviderDiscoveryDialog(')[1].split('function ProviderModelIcon(')[0];
-const discoverBody = editor.split('async function discover()')[1].split('async function appendSelectedCandidates()')[0];
+const discoverBody = editor.split('async function discover()')[1].split('function applyDiscoverySelection()')[0];
 const closeBody = editor.split('function closeDiscovery()')[1].split('React.useEffect')[0];
+const applyBody = editor.split('function applyDiscoverySelection()')[1].split('function addFieldOperation')[0];
 // Run actual async action functions with injected callbacks, not React hooks or a DOM simulation.
 const actions = vm.runInNewContext(`env => {
   const { namespace, namespaceId, discoveryBusy, profileDisabled, isNewCustom, isCustomRoute, routeId, urlText, endpointChanged, protocol, keyDraft, manager, discoveryController, stockCatalog, retentionController, setRetainedModelIds, setRetentionBusy, setRetentionError,
-    setDiscoveryOpen, setDiscoveryBusy, setDiscoveryCompleted, setDiscoveryError, setCandidateQuery, setCandidates, setSelectedCandidates } = env;
+    setDiscoveryOpen, setDiscoveryBusy, setDiscoveryCompleted, setDiscoveryError, setCandidateQuery, setCandidates, setSelectedCandidates, setDiscoveryBaseline,
+    retentionBusy, discoveryOpen, useDefaultCatalog, discoveryBaseline, catalogChoiceTouched, inheritedSources, selectionBlocked, selectionChanged,
+    selectedCandidateCount, modelRows, candidates, selectedCandidates, readInheritedSources, makeModelDraft, setModelRows, setModelQuery,
+    setExpandedModels, setModelDraftNotice, setModelsTouched, setUseDefaultCatalog, setFormError, revealModel } = env;
   function closeDiscovery() ${closeBody}
   async function discover() ${discoverBody}
-  return { discover, closeDiscovery };
+  function applyDiscoverySelection() ${applyBody}
+  return { discover, closeDiscovery, applyDiscoverySelection };
 }`, { AbortController, dedupeDiscoveredModels });
 const normalize = value => JSON.parse(JSON.stringify(value));
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 function fixture(discoverModels, overrides = {}) {
   const events = [];
-  const env = { namespace: {}, namespaceId: 'test', discoveryBusy: false, profileDisabled: false, isNewCustom: false, isCustomRoute: false, routeId: 'test-provider', urlText: 'https://models.example.test/v1', protocol: 'openai-completions', keyDraft: '', manager: { discoverModels }, discoveryController: { current: null }, retentionController: { current: null }, stockCatalog: true, ...overrides };
-  for (const name of ['setDiscoveryOpen', 'setDiscoveryBusy', 'setDiscoveryCompleted', 'setDiscoveryError', 'setCandidateQuery', 'setCandidates', 'setSelectedCandidates', 'setRetainedModelIds', 'setRetentionBusy', 'setRetentionError']) env[name] = value => { events.push([name, value]); };
+  const env = { namespace: {}, namespaceId: 'test', discoveryBusy: false, profileDisabled: false, modelRows: [], isNewCustom: false, isCustomRoute: false, routeId: 'test-provider', urlText: 'https://models.example.test/v1', protocol: 'openai-completions', keyDraft: '', manager: { discoverModels }, discoveryController: { current: null }, retentionController: { current: null }, stockCatalog: true, ...overrides };
+  for (const name of ['setDiscoveryOpen', 'setDiscoveryBusy', 'setDiscoveryCompleted', 'setDiscoveryError', 'setCandidateQuery', 'setCandidates', 'setSelectedCandidates', 'setDiscoveryBaseline', 'setRetainedModelIds', 'setRetentionBusy', 'setRetentionError']) env[name] = value => { events.push([name, value]); };
   return { env, events, ...actions(env) };
 }
 
-test('visible-only selection preserves hidden choices and never changes already-added model membership', () => {
-  const original = new Set(['hidden-selected', 'visible-old']);
-  const visible = Object.freeze([{ id: 'visible-new' }, { id: 'visible-old' }, { id: 'already-added' }]);
-  const added = new Set(['already-added']);
-  const selected = selectVisibleProviderCandidates(original, visible, added, true);
-  assert.deepEqual([...selected], ['hidden-selected', 'visible-old', 'visible-new']);
-  assert.deepEqual([...original], ['hidden-selected', 'visible-old']);
-  assert.deepEqual([...selectVisibleProviderCandidates(selected, visible, added, false)], ['hidden-selected']);
-  assert.deepEqual([...added], ['already-added']);
+test('visible-only selection toggles existing models and preserves hidden choices', () => {
+  const original = new Set(['hidden-selected', 'visible-existing']);
+  const visible = Object.freeze([{ id: 'visible-new' }, { id: 'visible-existing' }]);
+  const selected = selectVisibleProviderCandidates(original, visible, true);
+  assert.deepEqual([...selected], ['hidden-selected', 'visible-existing', 'visible-new']);
+  assert.deepEqual([...original], ['hidden-selected', 'visible-existing']);
+  assert.deepEqual([...selectVisibleProviderCandidates(selected, visible, false)], ['hidden-selected']);
+  assert.deepEqual([...selectVisibleProviderCandidates(selected, [{ id: 'visible-existing' }], false)], ['hidden-selected', 'visible-new']);
+});
+
+test('the picker separates configured models from live results without hiding missing models or duplicating IDs', () => {
+  const current = [{ id: 'gemini-old', name: 'Original' }, { id: 'gemini-kept', name: '' }, { id: '' }];
+  const found = [{ id: 'gemini-kept', name: 'Listed name' }, { id: 'gemini-new' }];
+  const models = normalize(providerDiscoveryChoices(current, found));
+  assert.deepEqual(models, [
+    { id: 'gemini-old', name: 'Original', existing: true, discovered: false },
+    { id: 'gemini-kept', name: 'Listed name', existing: true, discovered: true },
+    { id: 'gemini-new', existing: false, discovered: true },
+  ]);
+  assert.ok(providerDiscoveryChoices(current, []).every(model => model.existing && !model.discovered));
 });
 
 test('selection uses only visible model IDs and does not inspect source-private metadata', () => {
   const model = { id: 'model' };
   Object.defineProperty(model, 'source', { get() { throw new Error('private metadata must not be read'); } });
-  assert.deepEqual([...selectVisibleProviderCandidates(new Set(), [model, { id: 123 }], new Set(), true)], ['model']);
+  assert.deepEqual([...selectVisibleProviderCandidates(new Set(), [model, { id: 123 }], true)], ['model']);
 });
 
 test('discovery opens the modal before the explicit request and copies only the typed temporary key', async () => {
@@ -145,18 +161,82 @@ test('native modal owns focus and Escape, closes on cleanup and restores only it
   assert.ok(source.includes('.pq-model-dialog-body{min-height:0;overflow-y:auto;'));
 });
 
-test('discovery results exist only in the modal and confirmation remains additive and draft-only', () => {
-  assert.equal(editor.includes("candidates.length ? h('div', { className: 'pq-manager-discovery'"), false);
+test('the modal uses one editable selection and does not persist settings on Apply', () => {
   assert.ok(editor.includes('discoveryOpen ? h(ProviderDiscoveryDialog,'));
   assert.ok(editor.includes('onDismiss: closeDiscovery'));
-  assert.ok(editor.includes('if (profileDisabled || hasModelOverrides || nativeReasoningPending || discoveryBusy || retentionBusy || !discoveryOpen) return'));
-  assert.ok(editor.includes('candidates.filter(model => selectedCandidates.has(model.id) && !currentIds.has(model.id))'));
-  assert.ok(editor.includes('checked: alreadyAdded || selectedCandidates.has(model.id)'));
-  assert.ok(editor.includes('disabled: alreadyAdded || profileDisabled || discoveryBusy'));
-  assert.ok(editor.includes('selectVisibleProviderCandidates(current, visibleCandidates.map'));
-  assert.ok(editor.includes('if (discoveryOpen) closeDiscovery();'));
+  assert.ok(editor.includes('checked: selectedCandidates.has(model.id), disabled: selectionBlocked'));
+  assert.ok(editor.includes('const selectionBlocked = profileDisabled || discoveryBusy || retentionBusy || hasModelOverrides || nativeReasoningPending || !discoveryBaseline'));
+  assert.ok(editor.includes("t('providerManagerDiscoveryNotReturned')"));
+  assert.ok(editor.includes("onClick: applyDiscoverySelection"));
+  assert.doesNotMatch(editor, /[Ss]hortlist|only selected models|只使用所选模型/);
   assert.ok(closeBody.includes('discoveryController.current?.abort()'));
-  const append = editor.split('async function appendSelectedCandidates()')[1].split('function addFieldOperation')[0];
-  assert.equal(/manager\.(?:writeSettings|storeCredential)/.test(append), false);
-  assert.ok(append.includes('setDiscoveryOpen(false)'));
+  assert.equal(/manager\.(?:writeSettings|storeCredential)/.test(applyBody), false);
+  assert.ok(applyBody.includes('closeDiscovery()'));
+});
+
+test('Google discovery checks current defaults, including those the live listing omits, but not newly found IDs', async () => {
+  const h = fixture(async () => ({
+    kind: 'found', source: 'live', models: [{ id: 'gemini-kept' }, { id: 'gemini-new' }],
+    retainModelIds: ['gemini-kept', 'gemini-existing-only'],
+  }), { routeId: 'google', useDefaultCatalog: true, makeModelDraft: model => ({ ...model }) });
+  await h.discover();
+  assert.deepEqual([...h.events.filter(([name]) => name === 'setSelectedCandidates').at(-1)[1]], ['gemini-kept', 'gemini-existing-only']);
+  assert.equal(h.events.some(([name]) => name === 'setModelRows'), false);
+});
+
+function selectionFixture(overrides = {}) {
+  const discoveryBaseline = Object.freeze([
+    { id: 'gemini-kept', contextWindow: '1234', draftKey: 'keep', reasoningTouched: true },
+    { id: 'gemini-remove', draftKey: 'remove' }, { id: '', draftKey: 'unsaved' },
+    { id: 'gemini-existing-only', draftKey: 'current' },
+  ]);
+  const candidates = [{ id: 'gemini-kept', contextWindow: 4321 }, { id: 'gemini-new', maxTokens: 345 }];
+  let draft = discoveryBaseline;
+  let expanded = new Set(discoveryBaseline.map(row => row.draftKey));
+  const confirm = fixture(null, {
+    discoveryOpen: true, candidates, discoveryBaseline, selectionBlocked: false, selectionChanged: true, selectedCandidateCount: 3,
+    selectedCandidates: new Set(['gemini-kept', 'gemini-existing-only', 'gemini-new']),
+    setModelRows: value => { draft = value; }, setExpandedModels: update => { expanded = update(expanded); },
+    makeModelDraft: model => ({ ...model, draftKey: 'new' }),
+    setModelDraftNotice() {}, setModelsTouched() {}, setUseDefaultCatalog() {}, setFormError() {}, setModelQuery() {}, revealModel() {},
+    ...overrides,
+  });
+  return { ...confirm, baseline: discoveryBaseline, draft: () => draft, expanded: () => expanded };
+}
+
+test('Apply adds and removes models without overwriting retained drafts or removing a blank manual row', () => {
+  const h = selectionFixture();
+  h.applyDiscoverySelection();
+  assert.deepEqual(Array.from(h.draft(), row => row.id), ['gemini-kept', '', 'gemini-existing-only', 'gemini-new']);
+  assert.equal(h.draft()[0], h.baseline[0]);
+  assert.equal(h.draft()[3].maxTokens, 345);
+  assert.deepEqual([...h.expanded()], ['keep', 'unsaved', 'current']);
+  assert.ok(h.events.some(([name, value]) => name === 'setDiscoveryOpen' && !value));
+});
+
+test('Apply never stages an empty, unchanged or blocked selection; Cancel leaves a pending choice unapplied', () => {
+  for (const overrides of [{ selectedCandidateCount: 0 }, { selectionChanged: false }, { selectionBlocked: true }]) {
+    const h = selectionFixture(overrides);
+    h.applyDiscoverySelection();
+    assert.equal(h.draft(), h.baseline);
+  }
+  const h = selectionFixture();
+  h.closeDiscovery();
+  assert.equal(h.draft(), h.baseline);
+});
+
+test('closing discovery while waiting for the native baseline cannot initialize a stale selection', async () => {
+  const pending = deferred();
+  const started = deferred();
+  const h = fixture(async () => ({ kind: 'found', source: 'live', models: [] }), {
+    useDefaultCatalog: true,
+    readInheritedSources: () => { started.resolve(); return pending.promise; },
+    makeModelDraft: model => ({ ...model }),
+  });
+  const fetchModels = h.discover();
+  await started.promise;
+  h.closeDiscovery();
+  pending.resolve([{ id: 'gemini-keep' }]);
+  await fetchModels;
+  assert.equal(h.events.filter(([name]) => name === 'setDiscoveryBaseline').at(-1)[1], null);
 });

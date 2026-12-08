@@ -109,7 +109,8 @@ test('a late parsed success after cancellation is ignored; modal invalidates on 
   reply(json({ source: 'live', models: [{ id: 'late' }] }));
   assert.equal((await pending).kind, 'refused');
   assert.match(source, /useLayoutEffect\(\(\) => \{\s+if \(discoveryOpen\) closeDiscovery\(\);\s+\}, \[namespaceId, routeId, baseURL, protocol, keyDraft, currentRevision, profileDisabled\]\)/);
-  assert.ok(source.includes("discoveryCompleted?.source === 'live' ? t('providerManagerDiscoveryEmptyLive')"));
+  assert.ok(source.includes("discoveryCompleted?.source === 'live' && !candidates.length"));
+  assert.ok(source.includes("t('providerManagerDiscoveryEmptyLive')"));
 });
 
 test('the Fetch button describes temporary-key destination before the dialog is opened', () => {

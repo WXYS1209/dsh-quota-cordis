@@ -23,11 +23,12 @@ function boundedArray(rows, limit) {
   return rows;
 }
 
-function catalogById(rows, provider) {
+function catalogById(rows, provider, seenIds) {
   const result = new Map();
   const ambiguous = new Set();
   for (const row of boundedArray(rows, MAX_MODELS)) {
     if (!modelId(row?.id) || (provider !== undefined && row.provider !== provider)) continue;
+    seenIds?.add(row.id);
     if (result.has(row.id)) ambiguous.add(row.id);
     else result.set(row.id, row);
   }
@@ -210,9 +211,13 @@ export function createModelReasoningDirectory({ llm, settings, installation, run
     if (pi && (!obj(own(docs[0].value, 'providers')) || (route.declared && !profile))) throw error('catalog-unavailable');
     if (profile?.models !== undefined) boundedArray(profile.models, MAX_MODELS);
     const exactModels = profile?.models?.length ? catalogById(profile.models) : null;
-    const bases = catalog ? catalogById(catalog(provider), provider) : new Map();
+    const catalogIds = catalog ? new Set() : null;
+    const bases = catalog ? catalogById(catalog(provider), provider, catalogIds) : new Map();
     const baseProtocols = new Set([...bases.values()].map(base => base.api));
     const sharedProtocol = baseProtocols.size === 1 ? baseProtocols.values().next().value : undefined;
+    // Route fallback for an ID not in the bundled catalog. If duplicate IDs
+    // were discarded, their protocols cannot support a unanimous claim.
+    const catalogProtocol = catalogIds?.size === bases.size && PROTOCOLS.has(sharedProtocol) ? sharedProtocol : null;
     const known = exactModels ?? bases;
     const needsNativeWitness = native && permitsNativeResolution(route, profile, runtimeVersion);
     if (native && known.size > MAX_NATIVE_MODELS) throw error('catalog-unavailable');
@@ -241,7 +246,7 @@ export function createModelReasoningDirectory({ llm, settings, installation, run
       signal?.throwIfAborted();
     }
     const writable = settings.writable !== false;
-    return { models: rows.map(([id, model]) => {
+    return { catalogIds: catalogIds ? [...catalogIds] : null, catalogProtocol, models: rows.map(([id, model]) => {
       const { info, failed } = resolved.get(id) ?? {};
       if (native) return {
         id, name: label(info?.name ?? model.name, id), protocol: null, levels: info?.levels ?? [], wireMode: null, editable: false,
