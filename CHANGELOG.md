@@ -2,6 +2,10 @@
 
 All notable changes are documented here. Release dates from 0.7.3 use Asia/Shanghai (UTC+08:00); earlier entries retain their recorded UTC dates.
 
+## Unreleased
+
+- Experimental DSH 0.3.0-rc.1 compatibility: the host plugin, quota routes, settings routes and model-reasoning directory load on the isolated 0.3 runtime. The native catalog refresh accepts 0.3.0-rc.1 package generations. Real-browser UI acceptance is still pending.
+
 ## 0.8.0 — 2026-12-08
 
 - **Model discovery:** Select or deselect models directly. Add OpenCode Go catalog sync and fallback catalog updates for Codex, OpenAI, and Z.AI Coding Plan (China).

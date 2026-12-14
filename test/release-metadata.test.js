@@ -16,7 +16,7 @@ const emptyServices = {
 test('release identity, compatibility boundary and shipped metadata module are consistent', () => {
   assert.equal(manifest.version, '0.8.0');
   assert.equal(PLUGIN_VERSION, manifest.version);
-  assert.equal(manifest.engines.dsh, '>=0.2.2-rc.1 <0.2.3-0');
+  assert.equal(manifest.engines.dsh, '>=0.2.2-rc.1 <0.2.3-0 || =0.3.0-rc.1');
   assert.ok(manifest.files.includes('index.js'));
   assert.ok(manifest.files.includes('client.js'));
   assert.ok(manifest.files.includes('src'));
@@ -131,7 +131,7 @@ test('current and previous release entries are unique, with no new Requirements 
   for (const file of ['README.md', 'README.zh.md']) {
     const text = await readFile(new URL(`../${file}`, import.meta.url), 'utf8');
     assert.ok(text.includes(`**${manifest.version}**`));
-    assert.ok(text.includes('>=0.2.2-rc.1 <0.2.3-0'));
+    assert.ok(text.includes('>=0.2.2-rc.1 <0.2.3-0 || =0.3.0-rc.1'));
     assert.ok(text.includes('0.2.2-rc.5'));
     assert.equal(/^#{1,6}\s+(?:Requirements|系统要求|环境要求|依赖要求)\s*$/im.test(text), false);
   }

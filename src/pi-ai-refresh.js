@@ -6,22 +6,33 @@ import { resolveDshRuntimeVersion } from './version.js';
 
 const NATIVE_ID = 'llm-pi-ai';
 const NATIVE_PACKAGE = '@deepseek-ai/dsh-llm-pi-ai';
-const DSH_VERSION = '0.2.2-rc.5';
 const CORDIS = '@deepseek-ai/cordis';
+// Each supported Desktop runtime pins the exact adapter packages and Cordis
+// generation whose Fiber lifecycle this module was verified against. Add a
+// row only after the integration test passes on that runtime; an unknown
+// version fails closed instead of guessing from a nearby release.
+const NATIVE_RUNTIMES = new Map([
+  ['0.2.2-rc.5', { packageVersion: '0.2.2-rc.5', cordis: '4.1.0', loader: '1.1.0' }],
+  ['0.3.0-rc.1', { packageVersion: '0.3.0-rc.1', cordis: '4.2.0', loader: '1.2.0' }],
+]);
+export function nativeRuntimeSpec(runtimeVersion) {
+  return NATIVE_RUNTIMES.get(runtimeVersion);
+}
 // Cordis 4.1.0 FiberState is a const enum (not an ESM export).
 const LOADING = 1;
 const ACTIVE = 2;
 const failure = reason => ({ ok: false, reason });
 
 async function loadNativeAdapter(installation) {
-  if (resolveDshRuntimeVersion({ installation }) !== DSH_VERSION) return undefined;
+  const spec = nativeRuntimeSpec(resolveDshRuntimeVersion({ installation }));
+  if (!spec) return undefined;
   const requireFromDsh = createRequire(join(installation, 'package.json'));
   const matches = (name, version) => {
     const manifest = JSON.parse(readFileSync(requireFromDsh.resolve(`${name}/package.json`), 'utf8'));
     return manifest.name === name && manifest.version === version;
   };
-  if (!matches(NATIVE_PACKAGE, DSH_VERSION) || !matches('@deepseek-ai/dsh-config-editor', DSH_VERSION) ||
-      !matches(CORDIS, '4.1.0') || !matches('@deepseek-ai/cordis-plugin-loader', '1.1.0')) return undefined;
+  if (!matches(NATIVE_PACKAGE, spec.packageVersion) || !matches('@deepseek-ai/dsh-config-editor', spec.packageVersion) ||
+      !matches(CORDIS, spec.cordis) || !matches('@deepseek-ai/cordis-plugin-loader', spec.loader)) return undefined;
   return import(pathToFileURL(requireFromDsh.resolve(NATIVE_PACKAGE)).href);
 }
 

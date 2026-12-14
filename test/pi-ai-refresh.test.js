@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createPiAiRefresh } from '../src/pi-ai-refresh.js';
+import { createPiAiRefresh, nativeRuntimeSpec } from '../src/pi-ai-refresh.js';
 import { createCatalogInjector } from '../src/pi-ai-catalog.js';
 import { createGatewaySync } from '../src/gateway-sync.js';
 import { resolveDshRuntimeVersion } from '../src/version.js';
@@ -44,6 +44,14 @@ test('awaits one same-row lifecycle inside the HMR queue; reads no config or cre
   assert.deepEqual(calls, ['locked', 'restart']);
 });
 
+test('native refresh pins only verified Desktop runtime package generations', () => {
+  assert.deepEqual(nativeRuntimeSpec('0.2.2-rc.5'), { packageVersion: '0.2.2-rc.5', cordis: '4.1.0', loader: '1.1.0' });
+  assert.deepEqual(nativeRuntimeSpec('0.3.0-rc.1'), { packageVersion: '0.3.0-rc.1', cordis: '4.2.0', loader: '1.2.0' });
+  for (const version of ['0.2.2-rc.4', '0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.0-rc.2', '0.3.0', undefined]) {
+    assert.equal(nativeRuntimeSpec(version), undefined, String(version));
+  }
+});
+
 test('fails closed for unsupported version, replacement, ambiguous rows, or inactive fiber', async () => {
   const unsupported = createPiAiRefresh({ installation: fileURLToPath(new URL('..', import.meta.url)) });
   assert.equal(await unsupported.supported(), false);
@@ -79,9 +87,9 @@ test('waits for cold activation, respects cancellation before restart, and masks
 });
 
 const installation = process.env.DSH_INSTALL_DIR;
-const verifiedInstall = resolveDshRuntimeVersion({ installation }) === '0.2.2-rc.5';
-test('installed rc.5: cold MiniMax M4 and implicit models resolve on the same native row after refresh', {
-  skip: !verifiedInstall && 'requires the installed rc.5 runtime (Electron for an ASAR installation)',
+const verifiedInstall = ['0.2.2-rc.5', '0.3.0-rc.1'].includes(resolveDshRuntimeVersion({ installation }));
+test('installed supported runtime: cold MiniMax M4 and implicit models resolve on the same native row after refresh', {
+  skip: !verifiedInstall && 'requires an installed supported runtime (Electron for an ASAR installation)',
 }, async () => {
   const requireFromDsh = createRequire(join(installation, 'package.json'));
   const load = name => import(pathToFileURL(requireFromDsh.resolve(name)).href);
