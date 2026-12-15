@@ -16,7 +16,7 @@
   },
   "files": ["index.js", "client.js", "src", "company-rules.json", "cordis.patch.yml", "locale", "icon.png", "README.md", "README.zh.md", "CHANGELOG.md", "SECURITY.md", "docs", "LICENSES", "LICENSE"],
   "scripts": {"test": "node --test", "test:company-coverage": "node --test test/company-catalog-coverage.test.js", "sync:company-rules": "node scripts/sync-company-rules.js", "check:company-rules": "node scripts/sync-company-rules.js --check", "sync:company-brand-marks": "node scripts/sync-company-brand-marks.js", "check:company-brand-marks": "node scripts/sync-company-brand-marks.js --check", "check": "node scripts/check-syntax.js && node scripts/sync-company-rules.js --check && node scripts/sync-company-brand-marks.js --check"},
-  "engines": {"dsh": ">=0.2.2-rc.1 <0.2.3-0 || =0.3.0-rc.1"},
+  "engines": {"dsh": ">=0.2.2-rc.1 <0.3.1"},
   "publishConfig": {"access": "public"},
   "dsh": {
     "bundle": {"patch": "./cordis.patch.yml"},

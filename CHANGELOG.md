@@ -4,7 +4,7 @@ All notable changes are documented here. Release dates from 0.7.3 use Asia/Shang
 
 ## Unreleased
 
-- Experimental DSH 0.3.0-rc.1 compatibility: the host plugin, quota routes, settings routes and model-reasoning directory load on the isolated 0.3 runtime. The native catalog refresh accepts 0.3.0-rc.1 package generations. Real-browser UI acceptance is still pending.
+- Experimental DSH 0.3 compatibility: declare `>=0.2.2-rc.1 <0.3.1`. The host plugin, quota routes, settings routes and model-reasoning directory load on isolated 0.3.0-rc.1, and the native catalog refresh accepts 0.3.0-rc.1 package generations. Other 0.3.x versions and real-browser UI acceptance are still pending.
 
 ## 0.8.0 — 2026-12-08
 

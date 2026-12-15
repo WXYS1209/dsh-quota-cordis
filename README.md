@@ -16,7 +16,7 @@
 
 ## Install
 
-This documentation covers **0.8.0**. The declared DSH range is `>=0.2.2-rc.1 <0.2.3-0 || =0.3.0-rc.1`. The recommended baseline is **0.2.2-rc.5**; `0.3.0-rc.1` has only passed host-load and API smoke checks, not a real-browser UI acceptance.
+This documentation covers **0.8.0**. The declared DSH range is `>=0.2.2-rc.1 <0.3.1`. The recommended baseline is **0.2.2-rc.5**; `0.3.0-rc.1` has passed host-load and API smoke checks, but other 0.3.x versions have not been individually verified and real-browser UI acceptance is still pending.
 
 ```sh
 dsh plugin --profile desktop add dsh-quota-cordis
