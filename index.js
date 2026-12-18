@@ -1,6 +1,6 @@
 import { QuotaManager } from './src/manager.js';
 import { CodexOAuthController } from './src/codex-oauth.js';
-import { resolveDshRuntimeVersion, resolveHostDshInstallation } from './src/version.js';
+import { isSupportedDshVersion, resolveDshRuntimeVersion, resolveHostDshInstallation } from './src/version.js';
 import { describeOpenAIAdminKey, resolveOpenAIAdminKey } from './src/openai-admin.js';
 import { CompanyDomainAliasSettings, QuotaColorSettings, validateDockStyle } from './src/quota-settings.js';
 import { readProviderRouteHosts, nativeDeepSeekEndpointEnvironment } from './src/route-hosts.js';
@@ -85,6 +85,7 @@ export function apply(ctx, config = {}) {
   } : undefined);
   const launchEnvironment = nativeDeepSeekEndpointEnvironment(ctx.get('launchEnvironment'), () => process.env.DEEPSEEK_BASE_URL);
   const installation = resolveHostDshInstallation(ctx.get('profileContext'));
+  const runtimeVersion = resolveDshRuntimeVersion({ installation });
   const catalogGroupingSnapshot = loadModelCatalogGrouping(installation);
   const stockDirectoryEntry = async provider => {
     const rows = (await ctx.llm.listConfigurableProviders()).filter(row => row?.provider === provider && row.settingsNs === 'llm-pi-ai');
@@ -110,7 +111,7 @@ export function apply(ctx, config = {}) {
     settings: ctx.settings,
     llm: ctx.llm,
     injector: createCatalogInjector({ installation, route: ROUTE_ID }),
-    isStockRoute: async profile => resolveDshRuntimeVersion({ installation }) === '0.2.2-rc.5' && stockCatalogProfile(await stockDirectoryEntry(ROUTE_ID), profile),
+    isStockRoute: async profile => isSupportedDshVersion(runtimeVersion) && stockCatalogProfile(await stockDirectoryEntry(ROUTE_ID), profile),
     refreshAdapter: refreshPiAi,
     readConfig: () => gatewaySyncConfig,
     saveConfig: async value => {
@@ -163,7 +164,6 @@ export function apply(ctx, config = {}) {
   const catalogJson = (value, status = 200) => Response.json(value, {
     status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
   });
-  const runtimeVersion = resolveDshRuntimeVersion({ installation });
   const readModelReasoning = createModelReasoningDirectory({ llm: ctx.llm, settings: ctx.settings, installation, runtimeVersion });
   const effortCatalogs = new Map(EFFORT_DEFAULT_ROUTES.map(route => [route, createCatalogInjector({ installation, route })]));
   let activeReasoningReads = 0;

@@ -3,6 +3,7 @@
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolvePiAiPackageRoot } from './pi-ai-catalog.js';
+import { isSupportedDshVersion } from './version.js';
 
 const NS = 'llm-pi-ai';
 const MAX_MODELS = 1024;
@@ -163,11 +164,12 @@ function piRow({ id, base, model, profile, route, sharedProtocol, diagnostic, in
   };
 }
 
-// Only this audited native path is demonstrably offline: rc.5's public/API-key
-// adapter follows the remote listing only on the exact official origin (and
-// stock model set). The account adapter always follows a network-capable listing.
+// Only this native path is demonstrably offline: the public/API-key adapter
+// follows the remote listing only on the exact official origin (and stock model
+// set). The account adapter always follows a network-capable listing. Use the
+// declared compatibility range; unknown versions fail closed.
 function permitsNativeResolution(route, profile, runtimeVersion) {
-  if (runtimeVersion !== '0.2.2-rc.5' || route.provider !== 'deepseek-official'
+  if (!isSupportedDshVersion(runtimeVersion) || route.provider !== 'deepseek-official'
     || route.settingsNs !== 'llm-deepseek-api-key' || route.settingsPath.length !== 0 || typeof profile?.baseURL !== 'string') return false;
   try {
     const target = new URL(profile.baseURL);

@@ -1,4 +1,5 @@
 import { CODEX_EFFORT_ROWS } from './codex-effort-catalog.js';
+import { isSupportedDshVersion } from './version.js';
 
 // Model IDs, modes and levels are provider-specific. These are public metadata,
 // not proof that a user's account is entitled to a model. Never infer aliases.
@@ -17,7 +18,7 @@ export const EFFORT_DEFAULT_ROUTES = Object.freeze([...routes.keys()]);
 
 export async function readModelEffortDefaults({ provider, runtimeVersion, readStockProfile, loadCatalog, signal }) {
   const route = routes.get(provider);
-  if (!route || runtimeVersion !== '0.2.2-rc.5') return [];
+  if (!route || !isSupportedDshVersion(runtimeVersion)) return [];
   signal?.throwIfAborted();
   const stock = await readStockProfile(provider, signal);
   if (!stock || stock.profile?.compat?.supportsMidConvoEffort === true

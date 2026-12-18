@@ -2,21 +2,21 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { resolveDshRuntimeVersion } from './version.js';
+import { compareDshVersions, isSupportedDshVersion, resolveDshRuntimeVersion } from './version.js';
 
 const NATIVE_ID = 'llm-pi-ai';
 const NATIVE_PACKAGE = '@deepseek-ai/dsh-llm-pi-ai';
 const CORDIS = '@deepseek-ai/cordis';
-// Each supported Desktop runtime pins the exact adapter packages and Cordis
-// generation whose Fiber lifecycle this module was verified against. Add a
-// row only after the integration test passes on that runtime; an unknown
-// version fails closed instead of guessing from a nearby release.
-const NATIVE_RUNTIMES = new Map([
-  ['0.2.2-rc.5', { packageVersion: '0.2.2-rc.5', cordis: '4.1.0', loader: '1.1.0' }],
-  ['0.3.0-rc.1', { packageVersion: '0.3.0-rc.1', cordis: '4.2.0', loader: '1.2.0' }],
-]);
+// Use the declared >=0.2.2-rc.1 <0.3.1 compatibility range instead of a list of
+// individual releases. The adapter and Cordis generation still have to match
+// the installed package manifests exactly before refresh is allowed.
+const CORDIS_02 = { cordis: '4.1.0', loader: '1.1.0' };
+const CORDIS_03 = { cordis: '4.2.0', loader: '1.2.0' };
 export function nativeRuntimeSpec(runtimeVersion) {
-  return NATIVE_RUNTIMES.get(runtimeVersion);
+  if (!isSupportedDshVersion(runtimeVersion)) return undefined;
+  // 0.3.0 prereleases belong to the 0.3 generation; -0 sorts before all of them.
+  const before03 = compareDshVersions(runtimeVersion, '0.3.0-0') < 0;
+  return { packageVersion: runtimeVersion, ...(before03 ? CORDIS_02 : CORDIS_03) };
 }
 // Cordis 4.1.0 FiberState is a const enum (not an ESM export).
 const LOADING = 1;

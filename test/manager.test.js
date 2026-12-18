@@ -416,6 +416,37 @@ test('account wallets remain separate, and account queries never cache across ca
   } finally { await f.manager.dispose(); }
 });
 
+test('account quota does not depend on an editable settings document in DSH 0.3', async () => {
+  const f = fixture({ providers: {} });
+  const account = {
+    getState: () => ({ status: 'credential-stored' }),
+    getPlatformSession: () => ({ token: 'synthetic-account-session' }),
+    getBalance: () => ({ status: 'ready', value: [{ currency: 'CNY', balance: '10.00' }], bonusWallets: [] }),
+  };
+  f.services.deepseekAccount = account;
+  f.services.llm.listConfigurableProviders = () => [{ provider: 'deepseek-account', displayName: 'DeepSeek Account', settingsNs: 'deepseek-account', settingsPath: [] }];
+  f.services.settings.describe = () => [];
+  try {
+    const result = await f.manager.snapshot();
+    assert.deepEqual(result.rows.map(row => row.id), ['deepseek-account']);
+    assert.equal(result.rows[0].status, 'ok');
+    assert.equal(result.rows[0].metrics[0].amount, '10.00');
+  } finally { await f.manager.dispose(); }
+});
+
+test('a signed-in account without a directory entry is still discovered', async () => {
+  const f = fixture({ providers: {} });
+  f.services.deepseekAccount = {
+    getState: () => ({ status: 'credential-stored' }),
+    getPlatformSession: () => ({ token: 'synthetic-account-session' }),
+    getBalance: () => ({ status: 'ready', value: [{ currency: 'CNY', balance: '10.00' }], bonusWallets: [] }),
+  };
+  try {
+    const result = await f.manager.snapshot();
+    assert.deepEqual(result.rows.map(row => row.id), ['deepseek-account']);
+  } finally { await f.manager.dispose(); }
+});
+
 test('network helper rejects arbitrary destinations and redirects without disclosing errors', async () => {
   let calls = 0;
   await assert.rejects(readJson('https://evil.example', 'secret', { fetcher: () => { calls++; } }), /unsupported/);

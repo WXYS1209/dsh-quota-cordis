@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { PLUGIN_VERSION, resolveDshRuntimeVersion, resolveHostDshInstallation } from '../src/version.js';
+import { DSH_COMPATIBILITY_RANGE, isSupportedDshVersion, PLUGIN_VERSION, resolveDshRuntimeVersion, resolveHostDshInstallation } from '../src/version.js';
 import { QuotaManager } from '../src/manager.js';
 
 const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
@@ -16,13 +16,22 @@ const emptyServices = {
 test('release identity, compatibility boundary and shipped metadata module are consistent', () => {
   assert.equal(manifest.version, '0.8.0');
   assert.equal(PLUGIN_VERSION, manifest.version);
-  assert.equal(manifest.engines.dsh, '>=0.2.2-rc.1 <0.3.1');
+  assert.equal(manifest.engines.dsh, DSH_COMPATIBILITY_RANGE);
   assert.ok(manifest.files.includes('index.js'));
   assert.ok(manifest.files.includes('client.js'));
   assert.ok(manifest.files.includes('src'));
   assert.ok(manifest.scripts.check.includes('scripts/check-syntax.js'));
   for (const name of ['dependencies', 'optionalDependencies', 'peerDependencies']) assert.equal(Object.keys(manifest[name] ?? {}).length, 0);
   for (const script of ['preinstall', 'install', 'postinstall', 'prepublishOnly', 'prepack', 'postpack']) assert.equal(manifest.scripts[script], undefined);
+});
+
+test('runtime support helper follows the declared DSH range with SemVer precedence', () => {
+  for (const version of ['0.2.2-rc.1', '0.2.2-rc.10', '0.2.2', '0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.0-rc.2', '0.3.0', '0.3.0+build.7']) {
+    assert.equal(isSupportedDshVersion(version), true, version);
+  }
+  for (const version of ['0.2.2-rc.0', '0.2.1', '0.3.1', '0.3.2', '0.4.0', 'unknown', '', undefined]) {
+    assert.equal(isSupportedDshVersion(version), false, String(version));
+  }
 });
 
 test('plugin icon is exported as a direct transparent PNG inside the Host metadata limit', async () => {
@@ -133,6 +142,7 @@ test('current and previous release entries are unique, with no new Requirements 
     assert.ok(text.includes(`**${manifest.version}**`));
     assert.ok(text.includes('>=0.2.2-rc.1 <0.3.1'));
     assert.ok(text.includes('0.2.2-rc.5'));
+    assert.ok(text.includes('0.3.0-rc.2'));
     assert.equal(/^#{1,6}\s+(?:Requirements|系统要求|环境要求|依赖要求)\s*$/im.test(text), false);
   }
 });

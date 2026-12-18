@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readModelEffortDefaults } from '../src/model-effort-defaults.js';
 import { createCatalogInjector } from '../src/pi-ai-catalog.js';
-import { resolveDshRuntimeVersion } from '../src/version.js';
+import { isSupportedDshVersion, resolveDshRuntimeVersion } from '../src/version.js';
 
 const route = 'openai-codex';
 const runtimeVersion = '0.2.2-rc.5';
@@ -23,9 +23,11 @@ test('pinned Codex defaults are exact and never supersede installed or injected 
   assert.ok(!(await readModelEffortDefaults(fixture(undefined, { [sol]: base }))).some(row => row.id === sol));
 });
 
-test('Codex defaults require the audited version, stock profile and unanimous official transport', async () => {
+test('Codex defaults require the supported DSH range, stock profile and unanimous official transport', async () => {
   const notCalled = () => assert.fail('must decline before loading catalog');
-  assert.deepEqual(await readModelEffortDefaults({ provider: route, runtimeVersion: '0.2.2-rc.4', readStockProfile: notCalled, loadCatalog: notCalled }), []);
+  for (const unsupported of ['0.2.2-rc.0', '0.3.1']) {
+    assert.deepEqual(await readModelEffortDefaults({ provider: route, runtimeVersion: unsupported, readStockProfile: notCalled, loadCatalog: notCalled }), []);
+  }
   assert.deepEqual(await readModelEffortDefaults({ provider: route, runtimeVersion, readStockProfile: () => null, loadCatalog: notCalled }), []);
   assert.deepEqual(await readModelEffortDefaults(fixture([])), []);
   for (const override of [{ api: 'openai-responses' }, { baseUrl: 'https://gateway.invalid/backend-api' }, { provider: 'openai' }]) {
@@ -59,9 +61,9 @@ test('direct defaults keep exact model IDs, endpoints and provider-specific effo
 });
 
 const installation = process.env.DSH_INSTALL_DIR;
-const verifiedInstall = resolveDshRuntimeVersion({ installation }) === runtimeVersion;
-test('installed rc.5: Codex fallback follows actual catalog and returns no extra wire vocabulary', {
-  skip: !verifiedInstall && 'requires installed rc.5 (Electron for ASAR)',
+const verifiedInstall = isSupportedDshVersion(resolveDshRuntimeVersion({ installation }));
+test('installed supported runtime: Codex fallback follows actual catalog and returns no extra wire vocabulary', {
+  skip: !verifiedInstall && 'requires an installed supported runtime (Electron for ASAR)',
 }, async () => {
   const injector = createCatalogInjector({ installation, route });
   const catalog = await injector.load();
@@ -72,8 +74,8 @@ test('installed rc.5: Codex fallback follows actual catalog and returns no extra
   assert.deepEqual(defaults.find(row => row.id === sol), ids.has(sol) || Object.hasOwn(catalog.models, sol) ? undefined : expected);
 });
 
-test('installed rc.5: exact direct defaults match all three audited stock transports', {
-  skip: !verifiedInstall && 'requires installed rc.5 (Electron for ASAR)',
+test('installed supported runtime: exact direct defaults match all three audited stock transports', {
+  skip: !verifiedInstall && 'requires an installed supported runtime (Electron for ASAR)',
 }, async () => {
   for (const [provider, , , wanted] of directCases) {
     const injector = createCatalogInjector({ installation, route: provider });
@@ -85,8 +87,8 @@ test('installed rc.5: exact direct defaults match all three audited stock transp
   }
 });
 
-test('installed rc.5: saved exact rows expose intended levels through native model resolution', {
-  skip: !verifiedInstall && 'requires installed rc.5 (Electron for ASAR)',
+test('installed supported runtime: saved exact rows expose intended levels through native model resolution', {
+  skip: !verifiedInstall && 'requires an installed supported runtime (Electron for ASAR)',
 }, async () => {
   const requireFromDsh = createRequire(join(installation, 'package.json'));
   const load = name => import(pathToFileURL(requireFromDsh.resolve(name)).href);

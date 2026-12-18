@@ -4,7 +4,7 @@ All notable changes are documented here. Release dates from 0.7.3 use Asia/Shang
 
 ## Unreleased
 
-- Experimental DSH 0.3 compatibility: declare `>=0.2.2-rc.1 <0.3.1`. The host plugin, quota routes, settings routes and model-reasoning directory load on isolated 0.3.0-rc.1, and the native catalog refresh accepts 0.3.0-rc.1 package generations. Other 0.3.x versions and real-browser UI acceptance are still pending.
+- DSH 0.3 compatibility: make the engine declaration and runtime version gates uniformly accept `>=0.2.2-rc.1 <0.3.1`. Native pi-ai catalog refresh derives its adapter/Cordis generation from that range; reasoning defaults, native reasoning resolution and OpenCode Go stock-route detection use the same range. Restore the signed-in DeepSeek account quota row when DSH 0.3 no longer presents its settings form. Desktop 0.3.0-rc.2 UI was inspected and its host/API and native-refresh integration passed; other 0.3.x versions were not individually tested.
 
 ## 0.8.0 — 2026-12-08
 

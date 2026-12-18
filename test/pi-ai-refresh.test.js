@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createPiAiRefresh, nativeRuntimeSpec } from '../src/pi-ai-refresh.js';
 import { createCatalogInjector } from '../src/pi-ai-catalog.js';
 import { createGatewaySync } from '../src/gateway-sync.js';
-import { resolveDshRuntimeVersion } from '../src/version.js';
+import { isSupportedDshVersion, resolveDshRuntimeVersion } from '../src/version.js';
 
 const packageName = '@deepseek-ai/dsh-llm-pi-ai';
 const native = { name: 'llm-pi-ai', apply() {} };
@@ -44,10 +44,15 @@ test('awaits one same-row lifecycle inside the HMR queue; reads no config or cre
   assert.deepEqual(calls, ['locked', 'restart']);
 });
 
-test('native refresh pins only verified Desktop runtime package generations', () => {
-  assert.deepEqual(nativeRuntimeSpec('0.2.2-rc.5'), { packageVersion: '0.2.2-rc.5', cordis: '4.1.0', loader: '1.1.0' });
-  assert.deepEqual(nativeRuntimeSpec('0.3.0-rc.1'), { packageVersion: '0.3.0-rc.1', cordis: '4.2.0', loader: '1.2.0' });
-  for (const version of ['0.2.2-rc.4', '0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.0-rc.2', '0.3.0', undefined]) {
+test('native refresh derives each package generation from the supported DSH range', () => {
+  const spec = (packageVersion, cordis, loader) => ({ packageVersion, cordis, loader });
+  for (const version of ['0.2.2-rc.1', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.4']) {
+    assert.deepEqual(nativeRuntimeSpec(version), spec(version, '4.1.0', '1.1.0'), version);
+  }
+  for (const version of ['0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0']) {
+    assert.deepEqual(nativeRuntimeSpec(version), spec(version, '4.2.0', '1.2.0'), version);
+  }
+  for (const version of ['0.2.2-rc.0', '0.2.1', '0.3.1', '0.3.2', '0.4.0', undefined]) {
     assert.equal(nativeRuntimeSpec(version), undefined, String(version));
   }
 });
@@ -87,7 +92,7 @@ test('waits for cold activation, respects cancellation before restart, and masks
 });
 
 const installation = process.env.DSH_INSTALL_DIR;
-const verifiedInstall = ['0.2.2-rc.5', '0.3.0-rc.1'].includes(resolveDshRuntimeVersion({ installation }));
+const verifiedInstall = isSupportedDshVersion(resolveDshRuntimeVersion({ installation }));
 test('installed supported runtime: cold MiniMax M4 and implicit models resolve on the same native row after refresh', {
   skip: !verifiedInstall && 'requires an installed supported runtime (Electron for an ASAR installation)',
 }, async () => {

@@ -173,18 +173,20 @@ export class QuotaManager {
     for (const entry of directory) {
       if (seen.has(entry.provider)) continue;
       seen.add(entry.provider);
+      // DSH 0.3 stops exposing the account provider as an editable settings
+      // document. Its quota is still available through the account service, so
+      // do not make a missing config form hide the signed-in account row.
+      if (entry.provider === 'deepseek-account') {
+        if (deepseekAccount && (await deepseekAccount.getState()).status !== 'signed-out') {
+          rows.push({ id: entry.provider, name: entry.displayName || 'DeepSeek Account', kind: 'account', dashboardUrl: 'https://platform.deepseek.com/usage' });
+        }
+        continue;
+      }
       const doc = documents.get(entry.settingsNs);
       if (!doc) continue;
       const path = entry.settingsPath ?? [];
       const profile = atPath(doc, path);
       if (!profile || typeof profile !== 'object' || Array.isArray(profile)) continue;
-      if (entry.provider === 'deepseek-account') {
-        if (deepseekAccount && (await deepseekAccount.getState()).status !== 'signed-out') {
-          rows.push({ id: entry.provider, name: entry.displayName || 'DeepSeek Account', kind: 'account', dashboardUrl: 'https://platform.deepseek.com/usage' });
-          seen.add(entry.provider);
-        }
-        continue;
-      }
       const explicitRef = credentialRef(profile.apiKeyEnv);
       const refs = (entry.nativeAuth?.env ?? []).map(credentialRef).filter(Boolean);
       // Whole-section built-ins are always mounted, unlike saved pi-ai profiles.
@@ -220,6 +222,12 @@ export class QuotaManager {
       const classification = classifyProvider({ provider: entry.id, baseURL: entry.baseURL ?? entry.defaultBaseURL });
       const refs = (entry.nativeAuth?.env ?? []).map(credentialRef).filter(Boolean);
       rows.push({ id: entry.id, name: safeName(entry.name, entry.id), ...classification, refs });
+    }
+    // Some 0.3 profiles omit the account provider from the directory entirely.
+    // The account service is authoritative for whether an account is signed in.
+    if (!seen.has('deepseek-account') && deepseekAccount
+        && (await deepseekAccount.getState()).status !== 'signed-out') {
+      rows.push({ id: 'deepseek-account', name: 'DeepSeek Account', kind: 'account', dashboardUrl: 'https://platform.deepseek.com/usage' });
     }
     return rows;
   }

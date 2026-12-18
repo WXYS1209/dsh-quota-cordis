@@ -184,6 +184,12 @@ test('native resolution is allowed only on audited offline route configuration',
   assert.equal(native.wireMode, null);
   assert.deepEqual(native.levels, ['off', 'high', 'max']);
   assert.deepEqual(offline.calls, [[provider, 'm']]);
+  const current = fixture({ provider, routes, docs: docs('https://gateway.invalid/anthropic'), resolve, runtimeVersion: '0.3.0-rc.2' });
+  assert.equal((await only(current)).status, 'verified');
+  assert.deepEqual(current.calls, [[provider, 'm']]);
+  const outside = fixture({ provider, routes, docs: docs('https://gateway.invalid/anthropic'), resolve, runtimeVersion: '0.3.1' });
+  assert.equal((await only(outside)).status, 'insufficient-metadata');
+  assert.deepEqual(outside.calls, []);
 });
 
 test('GET registers buffered and shares same-origin checks and safe response headers', async () => {
