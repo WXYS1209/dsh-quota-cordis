@@ -114,7 +114,25 @@ async function main() {
   const hosts = { schemaVersion: 1, dshVersion: cli.version, piAiVersion: piAi.version, providers: Object.fromEntries(hostRows) };
   const version = `DSH ${cli.version} / pi-ai ${piAi.version}`;
   await saveSnapshot(fixturePath, snapshot, `Official provider catalog snapshot (${rows.length} providers)`, version, args.includes('--check'));
-  await saveSnapshot(hostsPath, hosts, `Model catalog display hosts (${hostRows.length} routes)`, version, args.includes('--check'));
+  let previousHosts;
+  try { previousHosts = JSON.parse(await readFile(hostsPath, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  await saveSnapshot(hostsPath, upsertHostGenerations(previousHosts, hosts), `Model catalog display hosts (${hostRows.length} routes)`, version, args.includes('--check'));
+}
+
+// Keep one verified snapshot per runtime generation so the display hint keeps
+// working across DSH updates; the running runtime's entry is replaced in place.
+const HOST_GENERATIONS_MAX = 32;
+export function upsertHostGenerations(previous, entry) {
+  let generations;
+  if (previous?.schemaVersion === 2 && Array.isArray(previous.generations)
+    && previous.generations.every(row => row && typeof row === 'object' && !Array.isArray(row))) generations = [...previous.generations];
+  else if (previous?.schemaVersion === 1) generations = [previous];
+  else generations = [];
+  const index = generations.findIndex(row => row.dshVersion === entry.dshVersion && row.piAiVersion === entry.piAiVersion);
+  if (index >= 0) generations[index] = entry;
+  else if (generations.length >= HOST_GENERATIONS_MAX) throw new Error(`model-catalog-hosts already lists ${generations.length} generations`);
+  else generations.push(entry);
+  return { schemaVersion: 2, generations };
 }
 
 async function saveSnapshot(file, snapshot, label, version, check) {

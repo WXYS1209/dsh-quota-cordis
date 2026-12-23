@@ -47,10 +47,10 @@ test('awaits one same-row lifecycle inside the HMR queue; reads no config or cre
 test('native refresh derives each package generation from the supported DSH range', () => {
   const spec = (packageVersion, cordis, loader) => ({ packageVersion, cordis, loader });
   for (const version of ['0.2.2-rc.1', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.4']) {
-    assert.deepEqual(nativeRuntimeSpec(version), spec(version, '4.1.0', '1.1.0'), version);
+    assert.deepEqual(nativeRuntimeSpec(version), spec(version, ['4.1.0', '4.2.0'], ['1.1.0', '1.2.0']), version);
   }
   for (const version of ['0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0']) {
-    assert.deepEqual(nativeRuntimeSpec(version), spec(version, '4.2.0', '1.2.0'), version);
+    assert.deepEqual(nativeRuntimeSpec(version), spec(version, ['4.2.0', '4.3.0'], ['1.2.0', '1.3.0']), version);
   }
   for (const version of ['0.2.2-rc.0', '0.2.1', '0.3.1', '0.3.2', '0.4.0', undefined]) {
     assert.equal(nativeRuntimeSpec(version), undefined, String(version));

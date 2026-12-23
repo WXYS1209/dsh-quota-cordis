@@ -16,7 +16,7 @@
 
 ## Install
 
-This documentation covers **0.8.0**. The declared DSH range and runtime version checks both use `>=0.2.2-rc.1 <0.3.1`; DSH `0.3.0-rc.2` has passed host/API, catalog-refresh and desktop-UI acceptance. `0.2.2-rc.5` remains the model-catalog and historical-quota baseline; intermediate versions have not each been re-tested.
+This documentation covers **0.8.1**. The declared DSH range and runtime version checks both use `>=0.2.2-rc.1 <0.3.1`; DSH `0.3.0-rc.2` has passed host/API, catalog-refresh and desktop-UI acceptance, and the current Desktop `0.3.0-rc.4` passed the complete suite including native refresh, OpenCode grouping and account discovery. `0.2.2-rc.5` remains the model-catalog and historical-quota baseline; intermediate versions have not each been re-tested.
 
 ```sh
 dsh plugin --profile desktop add dsh-quota-cordis

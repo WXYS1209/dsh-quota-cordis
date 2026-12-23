@@ -2,9 +2,12 @@
 
 All notable changes are documented here. Release dates from 0.7.3 use Asia/Shanghai (UTC+08:00); earlier entries retain their recorded UTC dates.
 
-## Unreleased
+## 0.8.1 — 2026-12-23
 
-- DSH 0.3 compatibility: make the engine declaration and runtime version gates uniformly accept `>=0.2.2-rc.1 <0.3.1`. Native pi-ai catalog refresh derives its adapter/Cordis generation from that range; reasoning defaults, native reasoning resolution and OpenCode Go stock-route detection use the same range. Restore the signed-in DeepSeek account quota row when DSH 0.3 no longer presents its settings form. Desktop 0.3.0-rc.2 UI was inspected and its host/API and native-refresh integration passed; other 0.3.x versions were not individually tested.
+- **DSH 0.3 compatibility:** Apply the declared `>=0.2.2-rc.1 <0.3.1` range uniformly to all runtime version gates. Native pi-ai catalog refresh derives its adapter/Cordis generation from the range and accepts patch updates within the shipped generation, so OpenCode Go sync and save-time catalog preparation work on current Desktop 0.3.0-rc.4; reasoning defaults, native reasoning resolution and stock-route detection follow the same range.
+- **OpenCode grouping:** Ship a second verified model-catalog display-host generation (DSH 0.3.0-rc.4 / pi-ai 1.9.0) so OpenCode and OpenCode Go keep their provider grouping when no route endpoint exists; the shipped snapshot now keeps one verified generation per runtime instead of a single pinned pair.
+- **DeepSeek account quota:** Restore the signed-in account row when DSH 0.3 no longer exposes an editable settings document, falling back to the account service when the directory omits the provider.
+- **Verification:** Desktop 0.3.0-rc.2 passed host/API, native-refresh and desktop-UI acceptance, and Desktop 0.3.0-rc.4 passed the complete suite including native refresh, grouping and account discovery. `0.2.2-rc.5` remains the model-catalog and historical-quota baseline; intermediate versions were not individually re-tested.
 
 ## 0.8.0 — 2026-12-08
 

@@ -97,9 +97,26 @@ export function createModelCatalogGrouping(snapshot, versions) {
   };
 }
 
+// The shipped file either is one schemaVersion-1 snapshot bound to a single
+// runtime generation, or a schemaVersion-2 document listing one entry per
+// verified generation. Selection stays exact: a host hint is only trusted
+// when the installed DSH and pi-ai pair is one of the snapshotted ones.
+export function selectCatalogHostSnapshot(document, versions) {
+  if (!record(document)) return null;
+  if (document.schemaVersion === 2) {
+    if (!Array.isArray(document.generations) || document.generations.length > 32) return null;
+    return document.generations.find(row => record(row) && row.schemaVersion === 1
+      && row.dshVersion === versions.dshVersion && row.piAiVersion === versions.piAiVersion) ?? null;
+  }
+  if (document.schemaVersion === 1
+    && document.dshVersion === versions.dshVersion && document.piAiVersion === versions.piAiVersion) return document;
+  return null;
+}
+
 export function loadModelCatalogGrouping(installation) {
   try {
     const versions = resolveModelCatalogVersions(installation);
-    return versions ? createModelCatalogGrouping(readJSON(asset), versions) : nil;
+    const snapshot = versions ? selectCatalogHostSnapshot(readJSON(asset), versions) : null;
+    return snapshot ? createModelCatalogGrouping(snapshot, versions) : nil;
   } catch { return nil; }
 }

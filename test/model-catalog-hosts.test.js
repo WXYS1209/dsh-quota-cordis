@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { modelCatalogHost } from '../scripts/snapshot-dsh-provider-catalog.js';
+import { modelCatalogHost, upsertHostGenerations } from '../scripts/snapshot-dsh-provider-catalog.js';
 
 const noRouteEndpoint = { defaultBaseURL: null, baseURLEnv: [] };
 const model = (id, baseUrl) => ({ id, baseUrl });
@@ -37,28 +37,51 @@ test('one unknown, templated or ambiguous model prevents a partial directory fal
   assert.equal(modelCatalogHost(noRouteEndpoint, [known, model('', 'https://catalog.example.com/v2')]), undefined);
 });
 
-test('shipped projection has the fixture versions and preserves distinct OpenCode routes', () => {
+test('shipped generations preserve distinct OpenCode routes and match the fixture baseline', () => {
   const read = relativePath => JSON.parse(readFileSync(new URL(relativePath, import.meta.url), 'utf8'));
   const artifact = read('../src/data/model-catalog-hosts.json');
   const snapshot = read('fixtures/dsh-provider-catalog.json');
-  assert.equal(artifact.schemaVersion, 1);
-  assert.equal(artifact.dshVersion, snapshot.dshVersion);
-  assert.equal(artifact.piAiVersion, snapshot.piAiVersion);
-  for (const id of ['opencode', 'opencode-go']) {
-    assert.equal(artifact.providers[id].hostname, 'opencode.ai');
-    assert.ok(artifact.providers[id].modelIds.length);
+  assert.equal(artifact.schemaVersion, 2);
+  assert.ok(Array.isArray(artifact.generations) && artifact.generations.length >= 1 && artifact.generations.length <= 32);
+  const seen = new Set();
+  for (const generation of artifact.generations) {
+    assert.equal(generation.schemaVersion, 1);
+    const pair = `${generation.dshVersion} / ${generation.piAiVersion}`;
+    assert.equal(seen.has(pair), false, pair);
+    seen.add(pair);
+    for (const id of ['opencode', 'opencode-go']) {
+      assert.equal(generation.providers[id].hostname, 'opencode.ai');
+      assert.ok(generation.providers[id].modelIds.length);
+    }
+    assert.notDeepEqual(generation.providers.opencode.modelIds, generation.providers['opencode-go'].modelIds);
+    for (const id of ['amazon-bedrock', 'azure', 'cloudflare-ai-gateway', 'cloudflare-workers-ai', 'google-vertex']) {
+      assert.equal(Object.hasOwn(generation.providers, id), false);
+    }
+    for (const [id, row] of Object.entries(generation.providers)) {
+      assert.deepEqual(Object.keys(row).sort(), ['hostname', 'modelIds']);
+      assert.deepEqual(row.modelIds, [...new Set(row.modelIds)].sort());
+    }
   }
-  assert.notDeepEqual(artifact.providers.opencode.modelIds, artifact.providers['opencode-go'].modelIds);
-  for (const id of ['amazon-bedrock', 'azure', 'cloudflare-ai-gateway', 'cloudflare-workers-ai', 'google-vertex']) {
-    assert.equal(Object.hasOwn(artifact.providers, id), false);
-  }
-  for (const [id, row] of Object.entries(artifact.providers)) {
+  const baseline = artifact.generations.find(row => row.dshVersion === snapshot.dshVersion && row.piAiVersion === snapshot.piAiVersion);
+  assert.ok(baseline, 'the fixture baseline needs a shipped grouping generation');
+  for (const [id, row] of Object.entries(baseline.providers)) {
     const source = snapshot.providers.find(entry => entry.id === id);
     assert.ok(source);
     assert.equal(source.defaultBaseURL, null);
     assert.deepEqual(source.baseURLEnv, []);
     assert.ok(source.modelBaseURLs.some(value => new URL(value).hostname === row.hostname));
-    assert.deepEqual(Object.keys(row).sort(), ['hostname', 'modelIds']);
-    assert.deepEqual(row.modelIds, [...new Set(row.modelIds)].sort());
   }
+});
+
+test('host generations upsert the running pair in place and convert legacy snapshots', () => {
+  const entry = versions => ({ schemaVersion: 1, ...versions, providers: { 'opencode-go': { hostname: 'opencode.ai', modelIds: ['m-one'] } } });
+  const rc5 = entry({ dshVersion: '0.2.2-rc.5', piAiVersion: '1.3.0' });
+  const rc4 = entry({ dshVersion: '0.3.0-rc.4', piAiVersion: '1.9.0' });
+  const rc4updated = { ...rc4, providers: { 'opencode-go': { hostname: 'opencode.ai', modelIds: ['m-two'] } } };
+  assert.deepEqual(upsertHostGenerations({ schemaVersion: 2, generations: [rc5, rc4] }, rc4updated), { schemaVersion: 2, generations: [rc5, rc4updated] });
+  assert.deepEqual(upsertHostGenerations(rc5, rc4), { schemaVersion: 2, generations: [rc5, rc4] });
+  assert.deepEqual(upsertHostGenerations(undefined, rc4), { schemaVersion: 2, generations: [rc4] });
+  const full = { schemaVersion: 2, generations: new Array(32).fill(rc5) };
+  assert.throws(() => upsertHostGenerations(full, rc4), /generations/);
+  assert.deepEqual(upsertHostGenerations(full, { ...rc5, providers: {} }).generations.length, 32);
 });

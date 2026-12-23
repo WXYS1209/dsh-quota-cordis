@@ -8,15 +8,19 @@ const NATIVE_ID = 'llm-pi-ai';
 const NATIVE_PACKAGE = '@deepseek-ai/dsh-llm-pi-ai';
 const CORDIS = '@deepseek-ai/cordis';
 // Use the declared >=0.2.2-rc.1 <0.3.1 compatibility range instead of a list of
-// individual releases. The adapter and Cordis generation still have to match
-// the installed package manifests exactly before refresh is allowed.
-const CORDIS_02 = { cordis: '4.1.0', loader: '1.1.0' };
-const CORDIS_03 = { cordis: '4.2.0', loader: '1.2.0' };
+// individual releases. The adapter and config editor still have to match the
+// running DSH version exactly; Cordis and the loader only have to stay within
+// the generation that release shipped (0.2: Cordis 4.1/loader 1.1, 0.3: Cordis
+// 4.2/loader 1.2). Patch updates such as Cordis 4.2.1 pass; the installed-
+// runtime integration test verifies the exact combination, and anything
+// outside the generation fails closed.
+const CORDIS_02 = { cordis: ['4.1.0', '4.2.0'], loader: ['1.1.0', '1.2.0'] };
+const CORDIS_03 = { cordis: ['4.2.0', '4.3.0'], loader: ['1.2.0', '1.3.0'] };
 export function nativeRuntimeSpec(runtimeVersion) {
   if (!isSupportedDshVersion(runtimeVersion)) return undefined;
   // 0.3.0 prereleases belong to the 0.3 generation; -0 sorts before all of them.
-  const before03 = compareDshVersions(runtimeVersion, '0.3.0-0') < 0;
-  return { packageVersion: runtimeVersion, ...(before03 ? CORDIS_02 : CORDIS_03) };
+  const generation = compareDshVersions(runtimeVersion, '0.3.0-0') < 0 ? CORDIS_02 : CORDIS_03;
+  return { packageVersion: runtimeVersion, cordis: generation.cordis, loader: generation.loader };
 }
 // Cordis 4.1.0 FiberState is a const enum (not an ESM export).
 const LOADING = 1;
@@ -27,12 +31,17 @@ async function loadNativeAdapter(installation) {
   const spec = nativeRuntimeSpec(resolveDshRuntimeVersion({ installation }));
   if (!spec) return undefined;
   const requireFromDsh = createRequire(join(installation, 'package.json'));
-  const matches = (name, version) => {
+  const manifestVersion = name => {
     const manifest = JSON.parse(readFileSync(requireFromDsh.resolve(`${name}/package.json`), 'utf8'));
-    return manifest.name === name && manifest.version === version;
+    return manifest.name === name ? manifest.version : undefined;
   };
-  if (!matches(NATIVE_PACKAGE, spec.packageVersion) || !matches('@deepseek-ai/dsh-config-editor', spec.packageVersion) ||
-      !matches(CORDIS, spec.cordis) || !matches('@deepseek-ai/cordis-plugin-loader', spec.loader)) return undefined;
+  const within = (version, [min, below]) => {
+    const low = compareDshVersions(version, min);
+    const high = compareDshVersions(version, below);
+    return low !== undefined && low >= 0 && high < 0;
+  };
+  if (manifestVersion(NATIVE_PACKAGE) !== spec.packageVersion || manifestVersion('@deepseek-ai/dsh-config-editor') !== spec.packageVersion) return undefined;
+  if (!within(manifestVersion(CORDIS), spec.cordis) || !within(manifestVersion('@deepseek-ai/cordis-plugin-loader'), spec.loader)) return undefined;
   return import(pathToFileURL(requireFromDsh.resolve(NATIVE_PACKAGE)).href);
 }
 

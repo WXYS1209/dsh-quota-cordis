@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { apply } from '../index.js';
-import { createModelCatalogGrouping, loadModelCatalogGrouping, resolveModelCatalogVersions } from '../src/model-catalog-grouping.js';
+import { createModelCatalogGrouping, loadModelCatalogGrouping, resolveModelCatalogVersions, selectCatalogHostSnapshot } from '../src/model-catalog-grouping.js';
 import { readProviderRouteHosts, resolveProviderBaseURL } from '../src/route-hosts.js';
 
 const versions = { dshVersion: '0.2.2-rc.5', piAiVersion: '1.3.0' };
@@ -22,6 +23,25 @@ test('binds catalog grouping to exact certified DSH and pi-ai versions', () => {
   assert.equal(resolveModelCatalogVersions('relative/install'), null);
   assert.equal(resolveModelCatalogVersions(new URL('.', import.meta.url).pathname), null);
 });
+
+test('the shipped hosts file selects the exact installed generation', () => {
+  const rc5 = { schemaVersion: 1, dshVersion: '0.2.2-rc.5', piAiVersion: '1.3.0', providers: { 'stock-gateway': row } };
+  const rc4 = { schemaVersion: 1, dshVersion: '0.3.0-rc.4', piAiVersion: '1.9.0', providers: { 'stock-gateway': row } };
+  const document = { schemaVersion: 2, generations: [rc5, rc4] };
+  assert.equal(selectCatalogHostSnapshot(document, { dshVersion: '0.3.0-rc.4', piAiVersion: '1.9.0' }), rc4);
+  assert.equal(selectCatalogHostSnapshot(document, { dshVersion: '0.2.2-rc.5', piAiVersion: '1.3.0' }), rc5);
+  assert.equal(selectCatalogHostSnapshot(document, { dshVersion: '0.3.0', piAiVersion: '1.9.0' }), null);
+  assert.equal(selectCatalogHostSnapshot(rc5, { dshVersion: '0.2.2-rc.5', piAiVersion: '1.3.0' }), rc5);
+  assert.equal(selectCatalogHostSnapshot(rc5, { dshVersion: '0.3.0-rc.4', piAiVersion: '1.9.0' }), null);
+  for (const invalid of [null, {}, { schemaVersion: 2, generations: [] }, { schemaVersion: 2, generations: new Array(33).fill(rc5) }, { schemaVersion: 3, generations: [rc5] }]) {
+    assert.equal(selectCatalogHostSnapshot(invalid, { dshVersion: '0.2.2-rc.5', piAiVersion: '1.3.0' }), null);
+  }
+});
+
+const shippedGenerations = async () => {
+  const document = JSON.parse(await readFile(new URL('../src/data/model-catalog-hosts.json', import.meta.url), 'utf8'));
+  return document.schemaVersion === 2 ? document.generations : [document];
+};
 
 test('requires the stock exact route and a compatible modeled profile', () => {
   for (const invalid of [{ ...entry, declared: true }, { ...entry, declared: undefined }, { ...entry, settingsNs: 'other' }, { ...entry, settingsPath: ['wrong', 'stock-gateway'] },
@@ -70,10 +90,10 @@ test('effective endpoint wins and invalid or ambiguous resolution never falls ba
   await checkHost({ ...entry, baseURLEnv: ['ENDPOINT'] }, {}, null, { resolve: async () => undefined });
 });
 
-test('managed Electron baseline loads both OpenCode routes when versions can be verified', { skip: !process.versions.electron || !process.env.DSH_INSTALL_DIR?.includes('.asar') }, t => {
+test('managed Electron baseline loads both OpenCode routes when versions can be verified', { skip: !process.versions.electron || !process.env.DSH_INSTALL_DIR?.includes('.asar') }, async t => {
   const observed = resolveModelCatalogVersions();
   assert.ok(observed, 'the managed Desktop package layout must resolve both versions');
-  if (observed.dshVersion !== versions.dshVersion || observed.piAiVersion !== versions.piAiVersion) return t.skip('installed catalog does not match the shipped test baseline');
+  if (!(await shippedGenerations()).some(row => row.dshVersion === observed.dshVersion && row.piAiVersion === observed.piAiVersion)) return t.skip('installed catalog has no shipped grouping snapshot');
   const installed = loadModelCatalogGrouping();
   for (const provider of ['opencode', 'opencode-go']) {
     assert.equal(installed({ ...entry, provider, settingsPath: ['providers', provider] }), 'opencode.ai');
@@ -85,7 +105,7 @@ test('Desktop plugin apply serves the grouping from profileContext without a she
   const installation = process.env.DSH_INSTALL_DIR;
   const observed = resolveModelCatalogVersions(installation);
   assert.ok(observed);
-  if (observed.dshVersion !== versions.dshVersion || observed.piAiVersion !== versions.piAiVersion) return t.skip('installed catalog does not match the shipped test baseline');
+  if (!(await shippedGenerations()).some(row => row.dshVersion === observed.dshVersion && row.piAiVersion === observed.piAiVersion)) return t.skip('installed catalog has no shipped grouping snapshot');
   const ids = ['opencode', 'opencode-go'];
   const register = new Map();
   const provided = new Map();
