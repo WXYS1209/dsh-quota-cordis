@@ -470,7 +470,7 @@ test('one shared operation backs both authenticated Fetch and the agent tool', a
     tools: { register: value => { tool = value; return () => {}; } },
     effect: fn => effects.push(fn()),
   };
-  assert.deepEqual(inject, ['llm', 'settings', 'credentials', 'connection', 'tools']);
+  assert.deepEqual(inject, ['llm', 'settings', 'credentials', 'deepseekAccount', 'connection', 'tools']);
   // Use an unsupported route: registration parity requires no real network.
   f.state.providers = { relay: { baseURL: 'https://relay.example' } };
   apply(ctx);

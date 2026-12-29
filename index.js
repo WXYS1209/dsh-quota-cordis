@@ -19,7 +19,11 @@ import { createPiAiRefresh } from './src/pi-ai-refresh.js';
 import { ROUTE_ID } from './src/gateway-catalog.js';
 
 export const name = 'provider-quota';
-export const inject = ['llm', 'settings', 'credentials', 'connection', 'tools'];
+// Cordis 4.2 (DSH 0.3) only reaches services through declared injection or a
+// committed dependency, and the typert account service is no longer visible to
+// an undeclared ctx.get. deepseek-account is part of dsh-base in every profile
+// that provides llm/settings, so declaring it cannot narrow the load surface.
+export const inject = ['llm', 'settings', 'credentials', 'deepseekAccount', 'connection', 'tools'];
 const ADMIN_KEY_REF = 'OPENAI_ADMIN_KEY_DSH';
 const validAdminKey = value => typeof value === 'string' && /^sk-admin-[A-Za-z0-9_-]{8,8192}$/.test(value);
 async function readSettingsPayload(request, parentSignal = request.signal) {

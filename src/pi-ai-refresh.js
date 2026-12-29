@@ -16,10 +16,13 @@ const CORDIS = '@deepseek-ai/cordis';
 // outside the generation fails closed.
 const CORDIS_02 = { cordis: ['4.1.0', '4.2.0'], loader: ['1.1.0', '1.2.0'] };
 const CORDIS_03 = { cordis: ['4.2.0', '4.3.0'], loader: ['1.2.0', '1.3.0'] };
+const CORDIS_04 = { cordis: ['4.3.0', '4.4.0'], loader: ['1.3.0', '1.4.0'] };
 export function nativeRuntimeSpec(runtimeVersion) {
   if (!isSupportedDshVersion(runtimeVersion)) return undefined;
-  // 0.3.0 prereleases belong to the 0.3 generation; -0 sorts before all of them.
-  const generation = compareDshVersions(runtimeVersion, '0.3.0-0') < 0 ? CORDIS_02 : CORDIS_03;
+  // 0.3.0 and 0.4.0 prereleases belong to their own generation; -0 sorts before
+  // all of them. 0.5.x fails closed through the support range above.
+  const generation = compareDshVersions(runtimeVersion, '0.3.0-0') < 0 ? CORDIS_02
+    : compareDshVersions(runtimeVersion, '0.4.0-0') < 0 ? CORDIS_03 : CORDIS_04;
   return { packageVersion: runtimeVersion, cordis: generation.cordis, loader: generation.loader };
 }
 // Cordis 4.1.0 FiberState is a const enum (not an ESM export).

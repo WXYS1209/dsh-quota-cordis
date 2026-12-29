@@ -2,6 +2,10 @@
 
 All notable changes are documented here. Release dates from 0.7.3 use Asia/Shanghai (UTC+08:00); earlier entries retain their recorded UTC dates.
 
+## Unreleased
+
+- DSH 0.4 compatibility: declare `>=0.2.2-rc.1 <0.5`. Native pi-ai catalog refresh adds the Cordis 4.3/loader 1.3.0 generation used by Desktop 0.4.0-rc.1 (patch updates within the generation pass), and the shipped model-catalog display-host snapshot gains a verified `0.4.0-rc.1 / pi-ai 1.11.0` generation so OpenCode grouping keeps working. Declare the `deepseekAccount` service so the signed-in account quota row works under Cordis 4.2+ service visibility rules. Desktop 0.4.0-rc.1 passed the complete suite (628 tests, 0 skipped) including native refresh, grouping and account discovery.
+
 ## 0.8.1 — 2026-12-23
 
 - **DSH 0.3 compatibility:** Apply the declared `>=0.2.2-rc.1 <0.3.1` range uniformly to all runtime version gates. Native pi-ai catalog refresh derives its adapter/Cordis generation from the range and accepts patch updates within the shipped generation, so OpenCode Go sync and save-time catalog preparation work on current Desktop 0.3.0-rc.4; reasoning defaults, native reasoning resolution and stock-route detection follow the same range.

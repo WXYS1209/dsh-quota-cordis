@@ -187,7 +187,7 @@ test('native resolution is allowed only on audited offline route configuration',
   const current = fixture({ provider, routes, docs: docs('https://gateway.invalid/anthropic'), resolve, runtimeVersion: '0.3.0-rc.2' });
   assert.equal((await only(current)).status, 'verified');
   assert.deepEqual(current.calls, [[provider, 'm']]);
-  const outside = fixture({ provider, routes, docs: docs('https://gateway.invalid/anthropic'), resolve, runtimeVersion: '0.3.1' });
+  const outside = fixture({ provider, routes, docs: docs('https://gateway.invalid/anthropic'), resolve, runtimeVersion: '0.5.0' });
   assert.equal((await only(outside)).status, 'insufficient-metadata');
   assert.deepEqual(outside.calls, []);
 });

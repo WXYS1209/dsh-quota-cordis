@@ -25,7 +25,7 @@ test('pinned Codex defaults are exact and never supersede installed or injected 
 
 test('Codex defaults require the supported DSH range, stock profile and unanimous official transport', async () => {
   const notCalled = () => assert.fail('must decline before loading catalog');
-  for (const unsupported of ['0.2.2-rc.0', '0.3.1']) {
+  for (const unsupported of ['0.2.2-rc.0', '0.5.0']) {
     assert.deepEqual(await readModelEffortDefaults({ provider: route, runtimeVersion: unsupported, readStockProfile: notCalled, loadCatalog: notCalled }), []);
   }
   assert.deepEqual(await readModelEffortDefaults({ provider: route, runtimeVersion, readStockProfile: () => null, loadCatalog: notCalled }), []);

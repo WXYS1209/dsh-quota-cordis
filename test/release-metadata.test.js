@@ -26,10 +26,11 @@ test('release identity, compatibility boundary and shipped metadata module are c
 });
 
 test('runtime support helper follows the declared DSH range with SemVer precedence', () => {
-  for (const version of ['0.2.2-rc.1', '0.2.2-rc.10', '0.2.2', '0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.0-rc.2', '0.3.0', '0.3.0+build.7']) {
+  for (const version of ['0.2.2-rc.1', '0.2.2-rc.10', '0.2.2', '0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.0-rc.2', '0.3.0', '0.3.0+build.7',
+    '0.4.0-alpha.1', '0.4.0-rc.1', '0.4.0', '0.4.1']) {
     assert.equal(isSupportedDshVersion(version), true, version);
   }
-  for (const version of ['0.2.2-rc.0', '0.2.1', '0.3.1', '0.3.2', '0.4.0', 'unknown', '', undefined]) {
+  for (const version of ['0.2.2-rc.0', '0.2.1', '0.5.0', '0.5.1', '0.6.0', 'unknown', '', undefined]) {
     assert.equal(isSupportedDshVersion(version), false, String(version));
   }
 });
@@ -143,9 +144,9 @@ test('current and previous release entries are unique, with no new Requirements 
   for (const file of ['README.md', 'README.zh.md']) {
     const text = await readFile(new URL(`../${file}`, import.meta.url), 'utf8');
     assert.ok(text.includes(`**${manifest.version}**`));
-    assert.ok(text.includes('>=0.2.2-rc.1 <0.3.1'));
+    assert.ok(text.includes('>=0.2.2-rc.1 <0.5'));
     assert.ok(text.includes('0.2.2-rc.5'));
-    assert.ok(text.includes('0.3.0-rc.2'));
+    assert.ok(text.includes('0.4.0-rc.1'));
     assert.equal(/^#{1,6}\s+(?:Requirements|系统要求|环境要求|依赖要求)\s*$/im.test(text), false);
   }
 });

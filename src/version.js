@@ -49,11 +49,14 @@ export function compareDshVersions(left, right) {
   return 0;
 }
 const DSH_MIN_VERSION = '0.2.2-rc.1';
-const DSH_BELOW_VERSION = '0.3.1';
+// The declared ceiling stays two-part in the engines string; the comparator
+// needs a full semver, so the same ceiling is spelled `0.5.0` below.
+const DSH_BELOW_VERSION = '0.5';
+const DSH_BELOW_SEMVER = '0.5.0';
 export const DSH_COMPATIBILITY_RANGE = `>=${DSH_MIN_VERSION} <${DSH_BELOW_VERSION}`;
 export function isSupportedDshVersion(version) {
   const low = compareDshVersions(version, DSH_MIN_VERSION);
-  const high = compareDshVersions(version, DSH_BELOW_VERSION);
+  const high = compareDshVersions(version, DSH_BELOW_SEMVER);
   return low !== undefined && low >= 0 && high < 0;
 }
 const readManifest = filename => JSON.parse(readFileSync(filename, 'utf8'));
