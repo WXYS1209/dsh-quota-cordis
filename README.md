@@ -16,7 +16,7 @@
 
 ## Install
 
-This documentation covers **0.8.1**. The declared DSH range and runtime version checks both use `>=0.2.2-rc.1 <0.5`; DSH `0.3.0-rc.2`/`0.3.0-rc.4` and the current Desktop `0.4.0-rc.1` (Cordis 4.3 / pi-ai 1.11) have passed host/API, catalog-refresh and desktop-UI acceptance. `0.2.2-rc.5` remains the model-catalog and historical-quota baseline; intermediate versions have not each been re-tested.
+This documentation covers **0.8.2**. The declared DSH range and runtime version checks both use `>=0.2.2-rc.1 <0.5`; DSH `0.3.0-rc.2`/`0.3.0-rc.4` and the current Desktop `0.4.0-rc.1` (Cordis 4.3 / pi-ai 1.11) have passed host/API, catalog-refresh and desktop-UI acceptance. `0.2.2-rc.5` remains the model-catalog and historical-quota baseline; intermediate versions have not each been re-tested.
 
 ```sh
 dsh plugin --profile desktop add dsh-quota-cordis
