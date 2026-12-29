@@ -14,7 +14,7 @@ const emptyServices = {
 };
 
 test('release identity, compatibility boundary and shipped metadata module are consistent', () => {
-  assert.equal(manifest.version, '0.8.2');
+  assert.equal(manifest.version, '0.9.0');
   assert.equal(PLUGIN_VERSION, manifest.version);
   assert.equal(manifest.engines.dsh, DSH_COMPATIBILITY_RANGE);
   assert.ok(manifest.files.includes('index.js'));
@@ -120,6 +120,8 @@ test('Host construction wires runtime metadata explicitly rather than changing s
 
 test('current and previous release entries are unique, with no new Requirements section', async () => {
   const changelog = await readFile(new URL('../CHANGELOG.md', import.meta.url), 'utf8');
+  assert.equal((changelog.match(/^## 0\.9\.0\b/gm) ?? []).length, 1);
+  assert.match(changelog, /^## 0\.9\.0 — 2026-12-29$/m);
   assert.equal((changelog.match(/^## 0\.8\.2\b/gm) ?? []).length, 1);
   assert.match(changelog, /^## 0\.8\.2 — 2026-12-29$/m);
   assert.equal((changelog.match(/^## 0\.8\.1\b/gm) ?? []).length, 1);
@@ -133,6 +135,7 @@ test('current and previous release entries are unique, with no new Requirements 
   assert.match(changelog, /^## 0\.7\.4 — 2026-11-19$/m);
   assert.equal((changelog.match(/^## 0\.7\.3\b/gm) ?? []).length, 1);
   assert.match(changelog, /^## 0\.7\.3 — 2026-11-19$/m);
+  assert.ok(changelog.indexOf('## 0.9.0') < changelog.indexOf('## 0.8.2'));
   assert.ok(changelog.indexOf('## 0.8.2') < changelog.indexOf('## 0.8.1'));
   assert.ok(changelog.indexOf('## 0.8.1') < changelog.indexOf('## 0.8.0'));
   assert.ok(changelog.indexOf('## 0.8.0') < changelog.indexOf('## 0.7.5'));

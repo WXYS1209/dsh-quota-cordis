@@ -15,7 +15,7 @@ const { placeQuotaPopup, quotaTone, codexCreditsPresentation, formatCodexCredits
 const viewport = { left: 0, top: 0, width: 1280, height: 800 };
 const rect = { left: 400, right: 700, top: 740, bottom: 768 };
 const normalize = value => JSON.parse(JSON.stringify(value));
-const { modelRouteCredentialPanel, billingRoutesForQuotaGroup, providerLeaveDecision, providerModelDraftRow, providerReasoningOverrideOperations } = vm.runInNewContext(`${pureBlock}\n({ modelRouteCredentialPanel, billingRoutesForQuotaGroup, providerLeaveDecision, providerModelDraftRow, providerReasoningOverrideOperations })`, { URL });
+const { modelRouteCredentialPanel, billingRoutesForQuotaGroup, providerLeaveDecision, providerModelDraftRow, providerModelDraftValue } = vm.runInNewContext(`${pureBlock}\n({ modelRouteCredentialPanel, billingRoutesForQuotaGroup, providerLeaveDecision, providerModelDraftRow, providerModelDraftValue })`, { URL });
 // Named declarations mark these sections without depending on their parameter lists.
 function functionSection(start, end) {
   const startIndex = source.search(new RegExp(`^\\s*function ${start}\\(`, 'm'));
@@ -115,30 +115,24 @@ test('saved-state processing preserves the SDK hasPath receiver for saved and em
   } finally { manager.dispose(); }
 });
 
-test('a stock reasoning save forwards only a revisioned model leaf through Settings mutate', async () => {
-  const calls = [];
-  const view = { writable: true, namespaces: [{ ns: 'llm-pi-ai', revision: 8 }] };
-  let conflict = false;
-  const manager = createProviderManager(providerManagerContext({
-    settingsMutate: async (...args) => {
-      calls.push(args);
-      return conflict ? { ok: false, error: { code: 'settings/conflict' } } : { ok: true, value: view };
-    },
-    settingsAcceptView: accepted => calls.push(['acceptView', accepted]),
-    credentialsDescribe: () => assert.fail('a reasoning edit does not read or modify credentials'),
-  }));
-  try {
-    const row = { ...providerModelDraftRow({ id: 'gpt-model' }, 'draft-1'), reasoningMode: 'custom', reasoningEntries: { high: 'high' }, reasoningTouched: true };
-    const ops = providerReasoningOverrideOperations(['providers', 'openai'], [row], {}, {}, {});
-    const expected = ['llm-pi-ai', [{ op: 'set', path: ['providers', 'openai', 'modelOverrides', 'gpt-model', 'reasoningEfforts'], value: { high: 'high' } }], 7];
-    const written = await manager.writeSettings('llm-pi-ai', ops, 7);
-    assert.equal(written.kind, 'written');
-    assert.equal(written.view, view);
-    assert.deepEqual(normalize(calls), [expected, ['acceptView', view]]);
-    conflict = true;
-    assert.equal((await manager.writeSettings('llm-pi-ai', ops, 7)).kind, 'conflict');
-    assert.deepEqual(normalize(calls), [expected, ['acceptView', view], expected]);
-  } finally { manager.dispose(); }
+test('model serialization keeps existing reasoning levels untouched', () => {
+  const original = { id: 'gpt-model', name: 'Original', reasoningEfforts: { low: 'low', high: 'high' }, contextWindow: 1000 };
+  const row = providerModelDraftRow(original, 'draft-1');
+  row.name = 'Renamed'; row.nameTouched = true;
+  row.contextWindow = '2000'; row.contextTouched = true;
+  assert.deepEqual(JSON.parse(JSON.stringify(providerModelDraftValue(row))), {
+    id: 'gpt-model', name: 'Renamed', contextWindow: 2000, reasoningEfforts: { low: 'low', high: 'high' },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(providerModelDraftValue(providerModelDraftRow({ id: 'plain-model' }, 'draft-2')))), { id: 'plain-model' });
+});
+
+test('model editor exposes official-style reasoning controls without legacy host lookups', () => {
+  assert.ok(editor.includes('h(ProviderModelReasoning,'));
+  assert.ok(source.includes("role: 'switch'"));
+  assert.ok(source.includes('providerManagerReasoningAdd'));
+  assert.ok(source.includes('providerManagerReasoningLevelsOnly'));
+  assert.equal(editor.includes('readReasoningModels'), false);
+  assert.equal(source.includes('api/provider-quota-model-reasoning'), false);
 });
 
 test('saved settings include whole-section user overrides without promoting defaults or changing editability', async () => {
@@ -1066,7 +1060,7 @@ test('provider manager separates settings from credentials and preserves drafts 
   assert.ok(editor.includes("typeof currentProfile.apiKeyEnv === 'string' && currentProfile.apiKeyEnv.trim().length"));
   assert.ok(editor.includes('if (typedKey) credentialReferenceCommittedRef.current = true'));
   assert.ok(editor.includes('!canKey && (keylessNativeAuth || !credentialReferenceCommittedRef.current)'));
-  assert.ok(editor.includes('manager.writeSettings(namespaceId, writeOps, revision, catalogTarget)'));
+  assert.ok(editor.includes('manager.writeSettings(namespaceId, ops, revision, catalogTarget)'));
   assert.ok(editor.includes("setFormError('providerManagerConflict')"));
   assert.ok(editor.includes("result.kind === 'catalog-missing' ? (canPrepareCatalog ? 'providerManagerSaveCatalogRetry' : 'providerManagerSaveRejectedCatalog')"));
   assert.equal(/formErrorDetail|result\.message|providerManagerSaveRejectedDetail/.test(editor), false);
@@ -1145,24 +1139,8 @@ test('inherited catalog previews cannot masquerade as the retained custom draft 
   assert.ok(editor.includes('const disabled = editorDisabled || useDefaultCatalog'));
   assert.ok(editor.includes('const nextModels = useDefaultCatalog ? undefined : modelValue'));
   assert.ok(editor.includes("setModelDraftNotice('providerManagerModelDraftNotice')"));
-  assert.ok(editor.includes('manager.writeSettings(namespaceId, writeOps, revision, catalogTarget)'));
+  assert.ok(editor.includes('manager.writeSettings(namespaceId, ops, revision, catalogTarget)'));
   assert.ok(editor.includes('manager.storeCredential(keyRef, typedKey)'));
-});
-
-test('reasoning uses exact-row evidence and the stock write path stays separate from structural catalog changes', () => {
-  assert.match(editor, /const metadataFor = id => reasoningModels\?\.get\(id\)/);
-  assert.match(editor, /const verifiedCapabilityFor = row => !endpointChanged && !protocolChanged && !isNewCustom && row\.id === row\.source\.id/);
-  assert.match(editor, /providerReasoningIssue\(modelRows, capabilityFor, false, canRestore\)/);
-  assert.match(editor, /providerReasoningIssue\(nativeReasoningRows, nativeCapabilityFor, false, nativeCanRestore\)/);
-  assert.match(editor, /catalogRouteUnchanged && openedUsesNative && useDefaultCatalog && !catalogChoiceTouched/);
-  assert.match(editor, /schema\.nodeAtPath\(schemaRoot, \[\.\.\.overridesPath, row\.id, 'reasoningEfforts'\]\)/);
-  assert.match(editor, /if \(implicitReasoning && !shouldSetModels\) ops\.push\(\.\.\.nativeReasoningOps\)/);
-  assert.match(editor, /hasChanges = nativeReasoningPending \|\|/);
-  const stockPanel = editor.split("implicitReasoning ? h('details'")[1]?.split("modelNode !== undefined ? h('section'")[0];
-  assert.ok(stockPanel, 'editable stock reasoning is outside the disabled structural model fields');
-  assert.match(stockPanel, /h\(ProviderModelReasoning, \{ row, metadata: \{ \.\.\.model, inheritedLevels: inherited \}, capability, canRestore: nativeCanRestore\(row\), disabled: editorDisabled/);
-  assert.match(stockPanel, /next\.set\(model\.id,/);
-  assert.doesNotMatch(stockPanel, /\b(?:setModelRows|updateModel|customizeCatalog)\(/);
 });
 
 test('discovery search preserves explicit selection and applies only eligible checked models to the draft', () => {

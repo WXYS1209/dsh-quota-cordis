@@ -2,6 +2,11 @@
 
 All notable changes are documented here. Release dates from 0.7.3 use Asia/Shanghai (UTC+08:00); earlier entries retain their recorded UTC dates.
 
+## 0.9.0 — 2026-12-29
+
+- **Official-style reasoning levels:** Replace Quota+'s custom verification and auto-fill logic with a reasoning-level control in the model editor modeled on DSH's official model settings: switch off inherits from the catalog, switch on starts with low / medium / high, supports add/remove and per-level API values, and keeps the official Gemini restrictions and validation. Quota+ no longer probes per-model support or auto-fills defaults.
+- **Removed custom logic:** Remove `/api/provider-quota-model-reasoning`, the model-reasoning directory, native capability verification, effort-default catalogs, manual declaration and catalog-level overrides. Quota and model-discovery behavior is unchanged.
+
 ## 0.8.2 — 2026-12-29
 
 - DSH 0.4 compatibility: declare `>=0.2.2-rc.1 <0.5`. Native pi-ai catalog refresh adds the Cordis 4.3/loader 1.3.0 generation used by Desktop 0.4.0-rc.1 (patch updates within the generation pass), and the shipped model-catalog display-host snapshot gains a verified `0.4.0-rc.1 / pi-ai 1.11.0` generation so OpenCode grouping keeps working. Declare the `deepseekAccount` service so the signed-in account quota row works under Cordis 4.2+ service visibility rules. Desktop 0.4.0-rc.1 passed the complete suite (628 tests, 0 skipped) including native refresh, grouping and account discovery, and the restored account row was verified live with real wallets after a Desktop restart.

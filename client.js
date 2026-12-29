@@ -161,51 +161,6 @@ window.__ModuleLoader__.load({
         return { kind: 'refused' };
       }
     }
-    async function requestProviderReasoningModels(baseURI, fetcher, provider, signal) {
-      if (!preparableCatalogModelId(provider)) return null;
-      try {
-        const url = new URL('api/provider-quota-model-reasoning', baseURI);
-        url.searchParams.set('provider', provider);
-        const response = await fetcher(url, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-          signal, headers: { Accept: 'application/json' } });
-        if (!response.ok) return null;
-        const data = await response.json();
-        signal.throwIfAborted();
-        if (!Array.isArray(data?.models) || data.models.length > 10000) return null;
-        const models = new Map();
-        const levels = value => Array.isArray(value) && value.length <= 16 && value.every(item => typeof item === 'string' && /^[a-z][a-z0-9]{0,31}$/.test(item))
-          ? [...new Set(value)] : null;
-        const mapping = value => Object.fromEntries(Object.entries(value ?? {}).filter(([key, wire]) => /^[a-z][a-z0-9]{0,31}$/.test(key)
-          && !['constructor', 'prototype'].includes(key) && (key === 'off' && wire === null || typeof wire === 'string' && wire.length <= 128 && !/[\u0000-\u001f\u007f]/.test(wire))).slice(0, 16));
-        for (const model of data.models) {
-          if (!validCatalogModelId(model?.id) || models.has(model.id)) continue;
-          models.set(model.id, {
-            id: model.id, name: typeof model.name === 'string' && model.name.length <= 512 ? model.name : model.id,
-            status: model.status, editable: model.editable === true, wireMode: model.wireMode,
-            levels: levels(model.levels), inheritedLevels: levels(model.inheritedLevels), effectiveLevels: levels(model.effectiveLevels),
-            reasoningLevelMap: mapping(model.reasoningLevelMap), inheritedReasoningLevelMap: mapping(model.inheritedReasoningLevelMap),
-          });
-        }
-        const catalogIds = Array.isArray(data.catalogIds) && data.catalogIds.length <= 1024
-          && data.catalogIds.every(validCatalogModelId) ? new Set(data.catalogIds) : null;
-        return { models, catalogIds, catalogProtocol: typeof data.catalogProtocol === 'string' ? data.catalogProtocol : null };
-      } catch { return null; }
-    }
-    const AUTO_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
-    const AUTO_EFFORT_ROUTES = ['openai-codex', 'openai', 'anthropic', 'xai'];
-    async function requestModelEffortDefaults(baseURI, fetcher, provider, signal) {
-      if (!AUTO_EFFORT_ROUTES.includes(provider)) return [];
-      try {
-        const url = new URL('api/provider-quota-model-reasoning', baseURI);
-        url.search = new URLSearchParams({ provider, view: 'effort-defaults' });
-        const response = await fetcher(url, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-          signal, headers: { Accept: 'application/json' } });
-        if (!response.ok) return [];
-        const data = await response.json();
-        signal.throwIfAborted();
-        return Array.isArray(data?.defaults) && data.defaults.length <= 32 ? data.defaults : [];
-      } catch { return []; }
-    }
     function isBundledProviderCatalog(entry, path) {
       return entry.settingsNs === 'llm-pi-ai' && entry.declared === false && path.length === 2 && path[0] === 'providers' && path[1] === entry.provider;
     }
@@ -240,37 +195,6 @@ window.__ModuleLoader__.load({
       const models = ops.find(op => op.op === 'set' && op.path.length === modelPath.length && op.path.every((key, i) => key === modelPath[i]))?.value;
       const existing = new Set(previous.map(model => model?.id));
       return Array.isArray(models) ? [...new Set(models.map(model => model?.id).filter(id => validCatalogModelId(id) && !existing.has(id)))] : [];
-    }
-    async function withModelEffortDefaults(ops, modelPath, addedIds, rows, capability, requiredLevel, load, allowAdaptive = false) {
-      const op = ops.find(op => op.op === 'set' && op.path.length === modelPath.length && op.path.every((key, i) => key === modelPath[i]));
-      if (!capability || !Array.isArray(op?.value) || addedIds.length > CATALOG_PREPARATION_LIMIT) return ops;
-      const untouched = new Set(rows.filter(row => !row.reasoningTouched && row.source.reasoningEfforts === undefined).map(row => row.id.trim()));
-      const added = new Set(addedIds);
-      const wanted = new Map(op.value.filter(model => added.has(model.id) && untouched.has(model.id)
-        && !Object.hasOwn(model, 'reasoningEfforts') && model.compat?.supportsMidConvoEffort !== true).map(model => [model.id, model]));
-      if (!wanted.size) return ops;
-      try {
-        const defaults = await load();
-        const maps = new Map(), seen = new Set();
-        for (const entry of defaults) {
-          if (!wanted.has(entry?.id)) continue;
-          if (seen.has(entry.id)) return ops;
-          seen.add(entry.id);
-          if (!Array.isArray(entry.levels) || entry.levels.length > 8) continue;
-          const model = wanted.get(entry.id);
-          if (entry.adaptiveThinking !== undefined && (entry.adaptiveThinking !== true || !allowAdaptive
-              || (model.compat?.forceAdaptiveThinking !== undefined && model.compat.forceAdaptiveThinking !== true))) continue;
-          const levels = AUTO_EFFORT_LEVELS.filter(level => entry.levels.includes(level) && capability.levels.includes(level));
-          if (!levels.length || (requiredLevel !== undefined && !levels.includes(requiredLevel))) continue;
-          maps.set(entry.id, {
-            reasoningEfforts: Object.fromEntries(levels.map(level => [level, level])),
-            ...(entry.adaptiveThinking ? { compat: { ...model.compat, forceAdaptiveThinking: true } } : {}),
-          });
-        }
-        if (!maps.size) return ops;
-        return ops.map(operation => operation !== op ? operation : { ...op, value: op.value.map(model =>
-          maps.has(model.id) ? { ...model, ...maps.get(model.id) } : model) });
-      } catch { return ops; }
     }
     function providerSettingsRefusal(error, namespace, catalogTarget) {
       if (error?.code === 'settings/conflict') return { kind: 'conflict' };
@@ -316,122 +240,58 @@ window.__ModuleLoader__.load({
     function providerModelsError(models, requireOne = false) {
       return providerModelIssue(models, requireOne)?.kind ?? null;
     }
+    const REASONING_INITIAL_LEVELS = ['low', 'medium', 'high'];
+    const REASONING_GEMINI_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
+    // Mirror the official model settings: the schema lists the offered levels;
+    // Gemini accepts only its own names, with API values equal to the level.
     function providerReasoningCapabilities(node, protocol) {
-      if (node?.type !== 'union' || node.list?.length !== 2) return null;
-      const branches = node.list;
-      if (!branches.some(branch => branch?.type === 'const' && branch.value === false)) return null;
-      const dict = branches.find(branch => branch?.type === 'dict');
+      const branches = Array.isArray(node?.list) ? node.list : [];
+      const dict = branches.find(branch => branch?.type === 'dict') ?? (node?.type === 'dict' ? node : undefined);
       if (!dict) return null;
-      const values = dict.inner?.type === 'union' ? dict.inner.list : [dict.inner];
-      if (!Array.isArray(values) || !values.some(branch => branch?.type === 'string') || values.some(branch => branch?.type !== 'string' && !(branch?.type === 'const' && branch.value === null))) return null;
       const keys = dict.sKey?.type === 'union' ? dict.sKey.list : [dict.sKey];
-      if (!Array.isArray(keys) || !keys.length || keys.length > 16 || keys.some(branch => branch?.type !== 'const' || typeof branch.value !== 'string' || !/^[a-z][a-z0-9]{0,31}$/.test(branch.value) || ['constructor', 'prototype'].includes(branch.value))) return null;
+      if (!Array.isArray(keys) || !keys.length || keys.length > 16) return null;
+      const allLevels = [...new Set(keys.map(branch => branch?.value).filter(value => typeof value === 'string' && /^[a-z][a-z0-9]{0,31}$/.test(value)))];
+      if (!allLevels.length) return null;
       const levelsOnly = protocol === 'google-generative-ai';
-      const levels = [...new Set(keys.map(branch => branch.value))].filter(level => !levelsOnly || ['minimal', 'low', 'medium', 'high'].includes(level));
+      const levels = levelsOnly ? allLevels.filter(level => REASONING_GEMINI_LEVELS.includes(level)) : allLevels;
       if (!levels.some(level => level !== 'off')) return null;
-      return { levels, levelsOnly, allowBlankOff: values.some(branch => branch?.type === 'const' && branch.value === null) };
+      return { levels, levelsOnly };
     }
-    // A selected level with a blank API value follows the official form's
-    // same-name default. A nullable off is kept as the separate protocol default.
-    function providerReasoningWireValue(level, value) {
-      return typeof value === 'string' ? value.trim() || level : value;
+    function readReasoningEntries(value) {
+      if (value === null) return [];
+      if (typeof value !== 'object' || Array.isArray(value)) return undefined;
+      return Object.entries(value);
     }
-    function verifiedModelReasoningCapability(schemaCapability, metadata) {
-      if (!schemaCapability || metadata?.status !== 'verified' || metadata.editable !== true
-        || !['same-name', 'mapped'].includes(metadata.wireMode) || !Array.isArray(metadata.levels)) return null;
-      const levelsOnly = schemaCapability.levelsOnly || metadata.wireMode === 'same-name';
-      const levelMap = metadata.reasoningLevelMap ?? {};
-      const inheritedLevelMap = metadata.inheritedReasoningLevelMap ?? {};
-      const levels = schemaCapability.levels.filter(level => metadata.levels.includes(level)
-        && (levelsOnly || Object.hasOwn(levelMap, level) || Object.hasOwn(inheritedLevelMap, level)));
-      if (!levels.some(level => level !== 'off')) return null;
-      return { levels, levelsOnly, allowBlankOff: schemaCapability.allowBlankOff, levelMap, inheritedLevelMap };
+    function acceptedReasoningValue(level, wire) {
+      return typeof wire === 'string' ? wire.length > 0 : wire === null && level === 'off';
     }
-    const MANUAL_REASONING_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-    const MANUAL_RESPONSES_APIS = ['openai-responses', 'openai-codex-responses', 'azure-openai-responses'];
-    function manualModelReasoningCapability(schemaCapability, { id, namespace, declared, catalog, inheritedIds, explicitApi, allowCatalogApi, compat }) {
-      if (namespace !== 'llm-pi-ai' || !schemaCapability || !validCatalogModelId(id) || inheritedIds.has(id)) return null;
-      if (!declared && (!catalog?.catalogIds || catalog.catalogIds.has(id))) return null;
-      const api = explicitApi ?? (allowCatalogApi ? catalog?.catalogProtocol : null);
-      // Only expose request-effort transports whose encoding is understood.
-      // The protocol does NOT establish what a particular model accepts.
-      const completions = api === 'openai-completions' && compat?.supportsReasoningEffort === true
-        && ['openai', 'deepseek', 'zai', 'qwen', 'together', 'baseten'].includes(compat.thinkingFormat);
-      if (!MANUAL_RESPONSES_APIS.includes(api) && !completions) return null;
-      const levels = MANUAL_REASONING_LEVELS.filter(level => schemaCapability.levels.includes(level));
-      // Omitting off makes DSH configure it as unsupported at the wire layer.
-      // A declared off:null can instead make Responses send effort:'none'.
-      return levels.length ? { manual: true, api, levels, levelsOnly: false } : null;
+    function reasoningEntriesIssue(entries, capability) {
+      if (!capability) return null;
+      if (capability.levelsOnly && entries.some(([level, wire]) => !capability.levels.includes(level) || wire !== level)) return 'providerManagerReasoningLevelsOnly';
+      if (entries.some(([level, wire]) => !acceptedReasoningValue(level, wire))) return 'providerManagerReasoningValueRequired';
+      if (!entries.some(([level]) => level !== 'off')) return 'providerManagerReasoningNeedsLevel';
+      return null;
     }
-    function manualReasoningTarget(route, endpoint, capability, id) {
-      return capability ? JSON.stringify([route, endpoint, capability.api, id.trim()]) : null;
-    }
-    function verifiedReasoningWires(capability, level) {
-      if (capability.manual) return capability.levels.includes(level)
-        ? [level, ...MANUAL_REASONING_LEVELS.filter(value => value !== level)] : [];
-      if (capability.levelsOnly) return [level];
-      return [...new Set([capability.levelMap?.[level], capability.inheritedLevelMap?.[level]].filter(wire =>
-        typeof wire === 'string' && wire.length > 0 || wire === null && level === 'off' && capability.allowBlankOff))];
-    }
-    function providerReasoningValue(row) {
-      if (row.reasoningMode === 'disabled') return false;
-      if (row.reasoningMode === 'custom') return Object.fromEntries(Object.entries(row.reasoningEntries).map(([level, wire]) => [level, providerReasoningWireValue(level, wire)]));
-      return undefined;
-    }
-    function sameProviderReasoning(left, right) {
-      if (left === right) return true;
-      if (!left || !right || typeof left !== 'object' || typeof right !== 'object' || Array.isArray(left) || Array.isArray(right)) return false;
-      const keys = Object.keys(left);
-      return keys.length === Object.keys(right).length && keys.every(key => Object.hasOwn(right, key) && left[key] === right[key]);
-    }
-    function providerReasoningOverrideOperations(path, rows, userOverrides, inheritedOverrides, effectiveOverrides) {
-      const ops = [];
-      const own = (value, key) => value && Object.hasOwn(value, key);
-      const field = 'reasoningEfforts';
-      for (const row of rows) {
-        if (!row.reasoningTouched || !validCatalogModelId(row.id) || ['__proto__', 'constructor', 'prototype'].includes(row.id)
-          || !['inherit', 'disabled', 'custom'].includes(row.reasoningMode)) continue;
-        const modelPath = [...path, 'modelOverrides', row.id];
-        const user = own(userOverrides, row.id) ? userOverrides[row.id] : undefined;
-        const inherited = own(inheritedOverrides, row.id) ? inheritedOverrides[row.id] : undefined;
-        const effective = own(effectiveOverrides, row.id) ? effectiveOverrides[row.id] : undefined;
-        const value = providerReasoningValue(row);
-        if (value === undefined || own(user, field) && sameProviderReasoning(value, inherited?.[field])) {
-          if (own(user, field) && !sameProviderReasoning(user[field], inherited?.[field])) {
-            ops.push({ op: 'unset', path: Object.keys(user).some(key => key !== field) ? [...modelPath, field] : modelPath });
-          }
-        } else if (!sameProviderReasoning(value, effective?.[field])) ops.push({ op: 'set', path: [...modelPath, field], value });
+    function providerReasoningIssue(rows, capability) {
+      if (!capability) return null;
+      for (let index = 0; index < rows.length; index++) {
+        if (rows[index].reasoningMode !== 'custom') continue;
+        const key = reasoningEntriesIssue(Object.entries(rows[index].reasoningEntries ?? {}), capability);
+        if (key) return { kind: 'reasoning', index, key };
       }
-      return ops;
-    }
-    function providerReasoningIssue(rows, capabilities, checkProtocolChange = false, canRestore) {
-      const index = rows.findIndex(row => {
-        const capability = typeof capabilities === 'function' ? capabilities(row) : capabilities;
-        if (!row.reasoningTouched && !(checkProtocolChange && capability?.levelsOnly && row.reasoningMode === 'custom')) return false;
-        if (row.reasoningMode === 'inherit' && canRestore?.(row)) return false;
-        if (!capability || !['inherit', 'disabled', 'custom'].includes(row.reasoningMode)) return true;
-        if (row.reasoningMode !== 'custom') return false;
-        const efforts = Object.entries(row.reasoningEntries);
-        return !efforts.some(([level]) => level !== 'off') || efforts.some(([level, value]) => {
-          const wire = row.reasoningTouched ? providerReasoningWireValue(level, value) : value;
-          return !capability.levels.includes(level) || (capability.manual
-            ? typeof value !== 'string' || !value.trim() || !verifiedReasoningWires(capability, level).includes(wire)
-            : capability.levelMap ? !verifiedReasoningWires(capability, level).includes(wire) : capability.levelsOnly ? wire !== level
-            : wire === null ? level !== 'off' || !capability.allowBlankOff : typeof wire !== 'string' || !wire.trim());
-        });
-      });
-      return index < 0 ? null : { kind: 'reasoning', index, field: 'reasoningEfforts' };
+      return null;
     }
     function providerModelDraftRow(model, draftKey) {
       const source = model && typeof model === 'object' && !Array.isArray(model) ? { ...model } : {};
+      const reasoningEntries = readReasoningEntries(source.reasoningEfforts);
       return {
         draftKey, source, id: typeof source.id === 'string' ? source.id : '', name: typeof source.name === 'string' ? source.name : '',
         contextWindow: source.contextWindow === undefined ? '' : String(source.contextWindow),
         maxTokens: source.maxTokens === undefined ? '' : String(source.maxTokens),
         modalities: Array.isArray(source.input) ? source.input.filter(value => PROVIDER_INPUT_MODALITIES.includes(value)) : [],
         inputTouched: false, nameTouched: false, contextTouched: false, maxTokensTouched: false,
-        reasoningMode: source.reasoningEfforts === undefined ? 'inherit' : source.reasoningEfforts === false ? 'disabled' : 'custom',
-        reasoningEntries: source.reasoningEfforts && typeof source.reasoningEfforts === 'object' && !Array.isArray(source.reasoningEfforts) ? { ...source.reasoningEfforts } : {},
+        reasoningMode: reasoningEntries === undefined ? 'inherit' : 'custom',
+        reasoningEntries: Object.fromEntries(reasoningEntries ?? []),
         reasoningTouched: false,
       };
     }
@@ -502,9 +362,8 @@ window.__ModuleLoader__.load({
       }
       if (row.inputTouched) { if (row.modalities.length) value.input = [...row.modalities]; else delete value.input; }
       if (row.reasoningTouched) {
-        const efforts = providerReasoningValue(row);
-        if (efforts === undefined) delete value.reasoningEfforts;
-        else value.reasoningEfforts = efforts;
+        if (row.reasoningMode === 'custom') value.reasoningEfforts = Object.fromEntries(Object.entries(row.reasoningEntries));
+        else delete value.reasoningEfforts;
       }
       return value;
     }
@@ -801,7 +660,7 @@ window.__ModuleLoader__.load({
     const dictionaries = {
       zh: {
         providerManagerCatalogGroupingSource: '来自内置模型目录，仅用于归组',
-        title: 'DSH Quota+', subtitle: '额度与用量展示面板；多供应商模型管理，增强 DSH 官方授权、可选模型与推理强度。', refresh: '刷新全部', refreshOne: '刷新', loading: '正在查询…', empty: '尚未发现已配置的提供商。请在「模型」标签或官方「模型」设置中添加提供商。',
+        title: 'DSH Quota+', subtitle: '额度与用量展示面板；多供应商模型管理，增强 DSH 官方授权、可选模型与推理等级。', refresh: '刷新全部', refreshOne: '刷新', loading: '正在查询…', empty: '尚未发现已配置的提供商。请在「模型」标签或官方「模型」设置中添加提供商。',
         api: 'API 余额与支出', subscription: '订阅额度', account: 'App 登录账户', current: '当前提供商额度', details: '额度详情', close: '关闭额度详情',
         balance: '可用余额', recharge: '充值余额', bonus: '赠送余额', rolling: '五小时', weekly: '周限', monthly: '月度', mcp: 'MCP 工具', quota: '额度窗口',
         used: '已用', left: '剩余', credits: '积分', codexCredits: 'Credits 余额', codexCreditsUnlimited: '不限额', codexCreditsAvailable: '可用（余额未提供）', codexCreditsUnavailable: '无可用 Credits', codexCreditsNotProvided: '未提供', codexCreditsNote: '账户用量积分，可能与其他功能共享；非 OpenAI API 余额。', tokens: 'Tokens', requests: '次', percent: '百分比', next: '重置于', updated: '更新于', stale: '数据已过期', staleDetail: '查询未成功，以下为上次成功数据。', never: '尚无成功数据', dashboard: '官方控制台', 'zai-api-billing-dashboard': '账单控制台', 'zai-plan-dashboard': '套餐用量',
@@ -817,7 +676,7 @@ window.__ModuleLoader__.load({
       },
       en: {
         providerManagerCatalogGroupingSource: 'Built-in model catalog; for grouping only',
-        title: 'DSH Quota+', subtitle: 'Quota and usage dashboard; multi-provider model management that extends DSH’s official authorization, model selection and reasoning effort.', refresh: 'Refresh all', refreshOne: 'Refresh', loading: 'Checking…', empty: 'No configured providers found. Add one in the Models tab or official Models settings.',
+        title: 'DSH Quota+', subtitle: 'Quota and usage dashboard; multi-provider model management that extends DSH’s official authorization, model selection and reasoning levels.', refresh: 'Refresh all', refreshOne: 'Refresh', loading: 'Checking…', empty: 'No configured providers found. Add one in the Models tab or official Models settings.',
         providerLeaveTitle: 'Discard unsaved changes?', providerLeaveDescription: 'Draft changes will be lost. Saved settings are not affected.', providerLeaveKeep: 'Keep editing', providerLeaveDiscard: 'Discard and continue', providerLeaveBusy: 'An update is in progress. Wait for it to finish before leaving.', providerSettingsCodexMoved: 'Manage Codex sign-in under Models → OpenAI → openai-codex.', colorsTab: 'Settings', providerSettingsTab: 'Quotas', providerManagerTab: 'Models', providerSettingsTitle: 'Quotas by provider', providerSettingsIntro: 'Select a provider to review quota status and configured routes. Manage provider configurations, model catalogs, and API keys on the Models tab. Advanced settings remain on the official Models page.', providerSettingsBack: 'Back to providers', providerRoutes: 'Configured routes', lowestRemaining: 'Lowest remaining quota', routesNeedAttention: 'Routes needing attention', providerNoQuota: 'No percentage quota available', providerAdditionalSettings: 'Additional settings', providerSettingsNoExtra: 'There are no additional settings for this provider here.', companyOpenAI: 'OpenAI', companyDeepSeek: 'DeepSeek', companyGlm: 'GLM / Z.AI', companyMiniMax: 'MiniMax', companyOpenCode: 'OpenCode', companyOther: 'Other / custom', settingsTitle: 'Quota display settings', settingsIntro: 'Choose the quota summary style below the composer and adjust the color thresholds for subscription windows. Balances and spend stay as amounts.', greenMin: 'Minimum remaining percentage for green', orangeMin: 'Minimum remaining percentage for orange', thresholdRules: 'Remaining ≥ green threshold is green; otherwise remaining ≥ orange threshold is orange; the rest is red. Colors are fixed theme colors and cannot be edited.', save: 'Save settings', defaults: 'Restore defaults to draft', saved: 'Settings saved and confirmed by reading them back.', settingsLoading: 'Loading settings…', readOnly: 'This configuration is read-only. Values can be viewed but not saved.', settingsRefresh: 'Reload saved values', defaultsNote: 'Defaults are green 50%, orange 25%. Restoring defaults only edits the draft; click Save to persist.',
         dockStyleLabel: 'Composer quota style', dockStyleText: 'Text', dockStyleRing: 'Ring', 'invalid-dock-style': 'Choose either text or ring.',
         'invalid-thresholds': 'Enter non-empty integers satisfying 0 ≤ orange < green ≤ 100.', 'settings-unavailable': 'Quota settings are unavailable. Reload and try again.', 'settings-conflict': 'Settings changed; saving was not confirmed. Reload and try again.', 'save-failed': 'Saving was not confirmed. Reload to check the actual saved values.', settingsForbidden: 'The settings check expired or write access is unavailable. Reload and try again.',
@@ -879,17 +738,11 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
         providerManagerUiProtocolRequired: '请选择此路由使用的协议。', providerManagerUiKeyRequired: '此协议必须提供 API Key。', providerManagerUiModelsRequired: '至少添加一个模型。', providerManagerUiNoModelsYet: '请使用下方的“手动添加模型”按钮添加目录条目。', providerManagerUiNothingToSave: '没有需要保存的更改。',
         providerManagerUiModelIdRequired: '每个模型都需要唯一的 ID。', providerManagerUiDuplicateModel: '模型 ID 重复。',
         providerManagerUiModelCapacityInvalid: '上下文窗口和最大输出 tokens 必须为正整数。', providerManagerUiModelModalitiesInvalid: '输入类型无效。',
-         providerManagerReasoning: '推理档位', providerManagerReasoningInherit: '继承模型目录', providerManagerReasoningDisabled: '不提供档位', providerManagerReasoningCustom: '自定义可选档位',
-          providerManagerReasoningEffective: '对话可选', providerManagerReasoningDraft: '保存后可选', providerManagerReasoningNone: '无可选档位', providerManagerReasoningUnconfirmed: '档位未确认',
-          providerManagerReasoningReadOnly: '无法确认可编辑的档位，保留现有设置。', providerManagerReasoningRestore: '恢复继承', providerManagerReasoningAdvanced: '高级：平台参数映射',
-          providerManagerReasoningManual: '手动声明档位', providerManagerReasoningManualHelp: '目录未提供此模型的档位。请仅勾选供应商文档明确支持的档位；Quota+ 不会探测或验证服务端是否接受。不提供 Off。',
-          providerManagerReasoningManualChanged: '模型 ID、路由、协议或连接地址已更改。请撤销本次档位编辑后，为新目标重新声明。',
-          providerManagerReasoningCatalog: '目录内模型的推理档位', providerManagerReasoningCatalogHelp: '展开模型查看档位。保存只修改改过档位的模型，不替换默认模型目录。',
-          providerManagerReasoningSearchMore: '最多显示前 80 个匹配模型，请搜索模型名或 ID 缩小范围。',
-          providerManagerReasoningRouteChanged: '连接或模型 ID 已更改。请撤销这次档位编辑，保存后再确认可选档位。', providerManagerReasoningDiscard: '撤销本次档位编辑', providerManagerReasoningKeepDefault: '必须保留路由已配置的默认档位',
-         providerManagerReasoningHelp: '这里只决定对话里可选哪些档位，不会切换当前会话的档位。「不提供档位」不等于强制服务端停止推理。',
-         providerManagerReasoningUnavailable: '以下档位或参数与当前配置不兼容。请移除后重新选择。', providerManagerReasoningRemove: '移除档位',
-         providerManagerReasoningWire: '平台参数', providerManagerReasoningOffBlank: '留空使用协议默认行为', providerManagerReasoningInvalid: '至少选择一个非 off 档位，并检查所选档位是否受当前协议支持。',
+        providerManagerReasoning: '推理等级', providerManagerReasoningLevel: '档位', providerManagerReasoningWire: 'API 参数值', providerManagerReasoningHelp: '推理等级说明',
+        providerManagerReasoningHelpText: 'API 参数值会写入请求的推理强度字段（如 OpenAI 的 reasoning_effort），默认与档位名相同；如有不同，以模型提供商的 API 文档为准。只有模型支持关闭思考时才添加 Off。它的参数值可以留空：留空时发送 API 协议自带的关闭指令，协议没有则不发送；填写后，接受参数值的协议会原样发送。',
+        providerManagerReasoningNeedsLevel: '至少添加一个 Off 以外的档位；不需要思考请关闭推理等级。', providerManagerReasoningValueRequired: 'Off 以外的档位都需要填写 API 参数值，且参数值不能为空字符串。',
+        providerManagerReasoningLevelsOnly: '此 API 协议仅接受 minimal、low、medium、high 和 xhigh 档位，且每个档位的 API 参数值须与档位名称相同。请修改或删除其他档位。',
+        providerManagerReasoningAdd: '添加档位', providerManagerReasoningRemove: '删除档位', providerManagerReasoningOffBlank: '可选',
         providerManagerUiRemoveConfirmNote: '移除只会删除此配置，不会卸载适配器，也不会删除已保存的凭据；如需清除凭据，请前往官方「模型」页单独操作。',
       },
       en: {
@@ -919,17 +772,11 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
         providerManagerUiProtocolRequired: 'Choose the protocol for this route.', providerManagerUiKeyRequired: 'This protocol requires an API key.', providerManagerUiModelsRequired: 'Add at least one model.', providerManagerUiNoModelsYet: 'Use the button below to add a model to this catalog.', providerManagerUiNothingToSave: 'There are no changes to save.',
         providerManagerUiModelIdRequired: 'Every model needs a unique ID.', providerManagerUiDuplicateModel: 'Model IDs must be unique.',
         providerManagerUiModelCapacityInvalid: 'Context window and maximum output tokens must be positive integers.', providerManagerUiModelModalitiesInvalid: 'Input modalities are invalid.',
-         providerManagerReasoning: 'Reasoning levels', providerManagerReasoningInherit: 'Inherit model catalog', providerManagerReasoningDisabled: 'Offer no levels', providerManagerReasoningCustom: 'Customize available levels',
-          providerManagerReasoningEffective: 'Available in chats', providerManagerReasoningDraft: 'Available after saving', providerManagerReasoningNone: 'No selectable levels', providerManagerReasoningUnconfirmed: 'Levels not confirmed',
-          providerManagerReasoningReadOnly: 'Editable levels could not be confirmed. Existing settings are kept.', providerManagerReasoningRestore: 'Restore inherited settings', providerManagerReasoningAdvanced: 'Advanced: platform value mapping',
-          providerManagerReasoningManual: 'Declare levels manually', providerManagerReasoningManualHelp: 'The catalog does not describe this model’s levels. Select only levels listed by the provider; Quota+ does not probe or verify server support. Off is not offered.',
-          providerManagerReasoningManualChanged: 'The model ID, route, protocol, or address changed. Discard these level edits and declare them again for the new target.',
-          providerManagerReasoningCatalog: 'Reasoning levels for catalog models', providerManagerReasoningCatalogHelp: 'Expand a model to view levels. Saving updates only the models you edited and does not replace the default catalog.',
-          providerManagerReasoningSearchMore: 'Showing at most the first 80 matches. Search by model name or ID to narrow the list.',
-          providerManagerReasoningRouteChanged: 'The connection or model ID changed. Discard these level edits and save before checking the available levels again.', providerManagerReasoningDiscard: 'Discard these level edits', providerManagerReasoningKeepDefault: 'Keep the route’s configured default level',
-         providerManagerReasoningHelp: 'This controls which levels chats offer, not the current conversation’s selection. Offering no levels does not force the provider to stop reasoning.',
-         providerManagerReasoningUnavailable: 'These levels or values are not supported by the current configuration. Remove them to choose replacements.', providerManagerReasoningRemove: 'Remove level',
-         providerManagerReasoningWire: 'Platform value', providerManagerReasoningOffBlank: 'Leave blank for the protocol default', providerManagerReasoningInvalid: 'Select at least one level besides off and check that the selected levels are supported by this protocol.',
+        providerManagerReasoning: 'Reasoning levels', providerManagerReasoningLevel: 'Level', providerManagerReasoningWire: 'API value', providerManagerReasoningHelp: 'About reasoning levels',
+        providerManagerReasoningHelpText: 'The API value is sent in the request\'s reasoning-effort field, such as OpenAI\'s reasoning_effort. It defaults to the level name; where the model provider\'s API documentation specifies a different value, follow it. Add Off only for a model that can turn reasoning off. Its API value is optional: when empty, the API protocol\'s own off instruction is sent, if the protocol has one; when set, protocols that accept a value send it as written.',
+        providerManagerReasoningNeedsLevel: 'Add at least one level besides Off, or turn reasoning levels off.', providerManagerReasoningValueRequired: 'Every level besides Off needs an API value, and no value can be empty.',
+        providerManagerReasoningLevelsOnly: 'This API protocol accepts only the minimal, low, medium, high, and xhigh levels, each with its level name as the API value. Change or remove the other levels.',
+        providerManagerReasoningAdd: 'Add level', providerManagerReasoningRemove: 'Delete level', providerManagerReasoningOffBlank: 'Optional',
         providerManagerUiRemoveConfirmNote: 'Removing this configuration does not uninstall its adapter or clear saved credentials. Clear credentials separately on the official Models page if needed.',
       },
     };
@@ -1014,6 +861,25 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
 .pq-model-dialog-footer>.pq-manager-note{margin:0 0 10px}
 .pq-model-dialog-footer .pq-manager-actions{justify-content:flex-end}
 .pq-model-dialog-footer .pq-manager-primary{background:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-label-primary);color:var(--dsw-alias-bg-layer-1)}
+.pq-manager-reasoning{margin:12px 0;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px}
+.pq-manager-reasoning-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.pq-manager-reasoning-label{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:500}
+.pq-manager-reasoning-help{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;padding:0;border:1px solid var(--dsw-alias-border-l1);border-radius:50%;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;line-height:1;cursor:help}
+.pq-manager-reasoning-toggle{margin:0}
+.pq-manager-reasoning-toggle input{appearance:none;-webkit-appearance:none;box-sizing:border-box;position:relative;flex:none;width:32px;height:18px;margin:0;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;background:var(--dsw-alias-bg-layer-2);cursor:pointer;transition:background .15s,border-color .15s}
+.pq-manager-reasoning-toggle input::after{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--dsw-alias-label-secondary);transition:transform .15s,background .15s}
+.pq-manager-reasoning-toggle input:checked{background:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-brand-primary)}
+.pq-manager-reasoning-toggle input:checked::after{transform:translateX(14px);background:var(--dsw-alias-bg-layer-1)}
+.pq-manager-reasoning-toggle input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+.pq-manager-reasoning-toggle input:disabled{opacity:.55;cursor:default}
+.pq-manager-reasoning-rows{display:grid;gap:6px;margin-top:8px}
+.pq-manager-reasoning-row{display:grid;grid-template-columns:minmax(90px,.8fr) minmax(0,1.5fr) auto;gap:8px;align-items:center}
+.pq-manager-reasoning-labels{font-size:11px;color:var(--dsw-alias-label-secondary)}
+.pq-manager-reasoning-row select,.pq-manager-reasoning-row input{box-sizing:border-box;width:100%;min-height:34px;padding:6px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px}
+.pq-manager-reasoning-row input[aria-invalid=true]{border-color:var(--dsw-alias-state-error-primary)}
+.pq-manager-reasoning-row select:focus-visible,.pq-manager-reasoning-row input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+.pq-manager-reasoning-remove{padding:4px}
+.pq-manager-reasoning-add{margin-top:8px}
 `;
     return {
       inject: ['slots', 'locale', 'remote', 'configForms', 'settingsSchema'],
@@ -2072,8 +1938,6 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               }
             },
             discoverModels: (namespace, request, signal) => requestProviderModelDiscovery(document.baseURI, fetch, namespace, request, signal),
-            readReasoningModels: (provider, signal) => requestProviderReasoningModels(document.baseURI, fetch, provider, AbortSignal.any([signal, AbortSignal.timeout(5000)])),
-            readModelEffortDefaults: provider => requestModelEffortDefaults(document.baseURI, fetch, provider, AbortSignal.timeout(1800)),
             readRetainedModels: (provider, signal) => readRetainedProviderModels(document.baseURI, fetch, provider, AbortSignal.any([signal, AbortSignal.timeout(5000)])),
             prepareModels: (provider, ids) => requestProviderCatalogPreparation(document.baseURI, fetch, provider, ids, AbortSignal.timeout(10000)),
             verifyPickerModels: (provider, ids) => requestProviderCatalogPreparation(document.baseURI, fetch, provider, ids, AbortSignal.timeout(6500), true),
@@ -2497,61 +2361,85 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             onClick: event => { if (event.target !== event.currentTarget) return; const rect = event.currentTarget.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dismissRef.current(); } },
             h('div', { className: 'pq-model-dialog-content' }, children));
         }
-        function ProviderModelReasoning({ row, metadata, capability, helpId, fieldRef, invalid, describedBy, onChange, canRestore = false, disabled = false }) {
-          const field = 'reasoningEfforts';
-          const entries = row.reasoningEntries;
-          const setEntries = reasoningEntries => onChange({ reasoningEntries, reasoningTouched: true });
-          const levelValue = level => {
-            if (capability.levelsOnly) return level;
-            return verifiedReasoningWires(capability, level)[0];
+        function ProviderModelReasoning({ row, capability, idPrefix, disabled, onChange }) {
+          const [typing, setTyping] = React.useState(null);
+          const [helpOpen, setHelpOpen] = React.useState(false);
+          const active = row.reasoningMode === 'custom';
+          const entries = active ? Object.entries(row.reasoningEntries ?? {}) : undefined;
+          const used = entries?.map(([level]) => level) ?? [];
+          const label = t('providerManagerReasoning');
+          const helpId = `${idPrefix}-help`;
+          const write = next => {
+            setTyping(null);
+            onChange({ reasoningMode: 'custom', reasoningEntries: Object.fromEntries(next), reasoningTouched: true });
           };
-          const showInherited = !row.reasoningTouched && row.reasoningMode === 'inherit' && metadata?.effectiveLevels == null && Array.isArray(metadata?.inheritedLevels);
-          const draftLevels = row.reasoningTouched
-            ? row.reasoningMode === 'disabled' ? [] : row.reasoningMode === 'custom' ? Object.keys(entries) : metadata?.inheritedLevels
-            : showInherited ? metadata.inheritedLevels : metadata?.effectiveLevels;
-          const modes = [['inherit', 'Inherit'], ['disabled', 'Disabled'], ['custom', 'Custom']];
-          const unused = capability && row.reasoningMode === 'custom'
-            ? Object.keys(entries).filter(level => !capability.levels.includes(level) || capability.levelsOnly && entries[level] !== level) : [];
-          return h('fieldset', { className: 'pq-manager-modalities pq-reasoning-panel', disabled },
-            h('legend', null, t('providerManagerReasoning')),
-            h('p', { className: 'pq-manager-note', role: 'status' },
-              `${t(row.reasoningTouched ? 'providerManagerReasoningDraft' : showInherited ? 'providerManagerReasoningInherit' : 'providerManagerReasoningEffective')} · ${draftLevels?.length
-                ? draftLevels.join(' · ') : t(draftLevels ? 'providerManagerReasoningNone' : 'providerManagerReasoningUnconfirmed')}`),
-            (capability || canRestore) && row.reasoningMode !== 'inherit' ? h('button', { type: 'button', className: 'pq-button pq-manager-link',
-                onClick: () => onChange({ reasoningMode: 'inherit', reasoningEntries: {}, reasoningTouched: true }) }, t('providerManagerReasoningRestore')) : null,
-            !capability ? h('p', { className: 'pq-manager-note' }, t('providerManagerReasoningReadOnly')) : h(React.Fragment, null,
-              h('div', { className: 'pq-manager-field' }, h('select', { ref: fieldRef?.(field), value: row.reasoningMode,
-                'aria-label': t('providerManagerReasoning'), 'aria-invalid': invalid?.(field), 'aria-describedby': [helpId, describedBy?.(field)].filter(Boolean).join(' '),
-                onChange: event => {
-                  const reasoningMode = event.target.value;
-                  const selected = capability.manual ? [] : metadata?.effectiveLevels?.length ? metadata.effectiveLevels : metadata?.inheritedLevels ?? [];
-                  const reasoningEntries = reasoningMode === 'custom' && !Object.keys(entries).length
-                    ? Object.fromEntries(selected.filter(level => capability.levels.includes(level)).map(level => [level, levelValue(level)])) : entries;
-                  onChange({ reasoningMode, reasoningEntries, reasoningTouched: true });
-                } }, ...modes.map(([value, label]) => h('option', { key: value, value }, t(capability.manual && value === 'custom' ? 'providerManagerReasoningManual' : `providerManagerReasoning${label}`))))),
-              h('p', { id: helpId, className: 'pq-manager-note' }, t(capability.manual ? 'providerManagerReasoningManualHelp' : 'providerManagerReasoningHelp')),
-              row.reasoningMode === 'custom' ? h('div', null,
-                unused.length ? h('div', null, h('p', { className: 'pq-manager-note' }, t('providerManagerReasoningUnavailable')),
-                  ...unused.map(level => h('button', { key: level, type: 'button', className: 'pq-button', onClick: () => {
-                    const next = { ...entries }; delete next[level]; setEntries(next);
-                  } }, `${t('providerManagerReasoningRemove')} ${level}`))) : null,
-                h('div', { className: 'pq-manager-model-numbers' }, ...capability.levels.map(level => h('label', { key: level, className: 'pq-manager-check' },
-                  h('input', { type: 'checkbox', checked: Object.hasOwn(entries, level), onChange: event => {
-                    const next = { ...entries };
-                    if (event.target.checked) next[level] = levelValue(level);
-                    else delete next[level];
-                    setEntries(next);
-                  } }), h('span', null, level)))),
-                !capability.levelsOnly && capability.levels.some(level => Object.hasOwn(entries, level))
-                  ? h('details', { className: 'pq-manager-connection' }, h('summary', null, t('providerManagerReasoningAdvanced')),
-                    h('div', { className: 'pq-manager-model-numbers' }, ...capability.levels.filter(level => Object.hasOwn(entries, level)).map(level => {
-                      const options = verifiedReasoningWires(capability, level);
-                      return h('label', { key: level, className: 'pq-manager-field' }, h('span', null, `${level} · ${t('providerManagerReasoningWire')}`),
-                        h('select', { value: options.includes(entries[level]) ? entries[level] ?? '' : 'unverified',
-                          onChange: event => setEntries({ ...entries, [level]: event.target.value || null }) },
-                          !options.includes(entries[level]) ? h('option', { value: 'unverified', disabled: true }, t('providerManagerReasoningUnconfirmed')) : null,
-                          ...options.map(wire => h('option', { key: wire ?? '', value: wire ?? '' }, wire ?? t('providerManagerReasoningOffBlank')))));
-                    }))) : null) : null));
+          const replaceAt = (current, index, entry) => current.map((existing, at) => at === index ? entry : existing);
+          const changeLevel = (index, from, wire, to) => {
+            const next = entries.map((entry, at) => at !== index ? entry : [to,
+              !capability.levelsOnly && typeof wire === 'string' && wire.length > 0 && wire !== from && from !== 'off' && to !== 'off' ? wire : (to === 'off' ? null : to)]);
+            write(next);
+          };
+          const addLevel = () => {
+            const highest = Math.max(-1, ...used.map(level => capability.levels.indexOf(level)));
+            const level = capability.levels.find((candidate, index) => index > highest && !used.includes(candidate))
+              ?? capability.levels.find(candidate => !used.includes(candidate));
+            if (level === undefined) return;
+            write([...entries, [level, level === 'off' ? null : level]]);
+          };
+          const removeLevel = index => write(entries.filter((_, at) => at !== index));
+          const toggle = checked => {
+            setTyping(null);
+            if (!checked) {
+              onChange({ reasoningMode: 'inherit', reasoningEntries: {}, reasoningTouched: true });
+              return;
+            }
+            const initial = REASONING_INITIAL_LEVELS.filter(level => capability.levels.includes(level)).map(level => [level, level]);
+            onChange({ reasoningMode: 'custom', reasoningEntries: Object.fromEntries(initial), reasoningTouched: true });
+          };
+          const issue = entries ? reasoningEntriesIssue(entries, capability) : null;
+          const inputDisabled = disabled || capability.levelsOnly;
+          return h('div', { className: 'pq-manager-reasoning', role: 'group', 'aria-label': label },
+            h('div', { className: 'pq-manager-reasoning-head' },
+              h('span', { className: 'pq-manager-reasoning-label' },
+                h('span', null, label), ' ',
+                h('button', { type: 'button', className: 'pq-manager-reasoning-help', 'aria-label': t('providerManagerReasoningHelp'), 'aria-expanded': helpOpen, 'aria-controls': helpId, onClick: () => setHelpOpen(open => !open), title: t('providerManagerReasoningHelp') }, '?')),
+              h('label', { className: 'pq-manager-check pq-manager-reasoning-toggle' },
+                h('input', { type: 'checkbox', role: 'switch', 'aria-label': label, checked: active, disabled, onChange: event => toggle(event.target.checked) }),
+                h('span', { className: 'pq-sr-only' }, label))),
+            helpOpen ? h('p', { id: helpId, className: 'pq-manager-note' }, t('providerManagerReasoningHelpText')) : null,
+            entries !== undefined ? h('div', { className: 'pq-manager-reasoning-rows' },
+              entries.length ? h('div', { className: 'pq-manager-reasoning-row pq-manager-reasoning-labels', 'aria-hidden': 'true' },
+                h('span', null, t('providerManagerReasoningLevel')),
+                h('span', null, t('providerManagerReasoningWire')),
+                h('span', null)) : null,
+              entries.map(([level, wire], index) => {
+                const options = [...(capability.levels.includes(level) ? [] : [level]), ...capability.levels.filter(choice => choice === level || !used.includes(choice))];
+                const typingHere = typing?.index === index;
+                return h('div', { key: `${index}-${level}`, className: 'pq-manager-reasoning-row' },
+                  h('select', { value: level, 'aria-label': `${t('providerManagerReasoningLevel')} ${index + 1}`, disabled,
+                    onChange: event => changeLevel(index, level, wire, event.target.value) },
+                    ...options.map(choice => h('option', { key: choice, value: choice }, choice))),
+                  h('input', { type: 'text', value: typingHere ? typing.text : (typeof wire === 'string' ? wire : ''),
+                    placeholder: level === 'off' ? t('providerManagerReasoningOffBlank') : level,
+                    'aria-label': `${level} ${t('providerManagerReasoningWire')}`, 'aria-invalid': !acceptedReasoningValue(level, wire) || undefined,
+                    disabled: inputDisabled,
+                    onChange: event => {
+                      setTyping({ index, text: event.target.value });
+                      const trimmed = event.target.value.trim();
+                      const next = replaceAt(entries, index, [level, trimmed.length === 0 ? (level === 'off' ? null : level) : trimmed]);
+                      onChange({ reasoningMode: 'custom', reasoningEntries: Object.fromEntries(next), reasoningTouched: true });
+                    },
+                    onBlur: () => {
+                      setTyping(null);
+                      if (!acceptedReasoningValue(level, wire)) {
+                        const next = replaceAt(entries, index, [level, level === 'off' ? null : level]);
+                        onChange({ reasoningMode: 'custom', reasoningEntries: Object.fromEntries(next), reasoningTouched: true });
+                      }
+                    } }),
+                  h('button', { type: 'button', className: 'pq-button pq-model-icon pq-manager-reasoning-remove', title: t('providerManagerReasoningRemove'), 'aria-label': `${t('providerManagerReasoningRemove')} ${level}`, disabled, onClick: () => removeLevel(index) }, h(ProviderModelIcon, { name: 'trash' })));
+              }),
+              issue ? h('p', { className: 'pq-manager-error', role: 'alert' }, t(issue)) : null,
+              h('button', { type: 'button', className: 'pq-button pq-manager-reasoning-add', disabled: disabled || capability.levels.every(level => used.includes(level)), onClick: addLevel }, '+ ', t('providerManagerReasoningAdd'))) : null);
         }
         function ProviderQuotaNavIcon({ size = 16 }) {
           return h('svg', { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.45, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, focusable: 'false' },
@@ -2607,12 +2495,6 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const [formError, setFormError] = React.useState(null);
           const [catalogErrorId, setCatalogErrorId] = React.useState(null);
           const [retainedModelIds, setRetainedModelIds] = React.useState(null);
-          const [reasoningCatalog, setReasoningCatalog] = React.useState(null);
-          const reasoningModels = reasoningCatalog?.models;
-          const [reasoningDrafts, setReasoningDrafts] = React.useState(() => new Map());
-          const [reasoningSearch, setReasoningSearch] = React.useState('');
-          const [reasoningLoads, setReasoningLoads] = React.useState('idle');
-          const [reasoningRetry, setReasoningRetry] = React.useState(0);
           const [retentionBusy, setRetentionBusy] = React.useState(false);
           const [retentionError, setRetentionError] = React.useState(false);
           const retentionController = React.useRef(null);
@@ -2635,21 +2517,13 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const currentRevision = namespace?.revision;
           const stale = !profileCommittedRef.current && Number.isFinite(openedRevision.current) && Number.isFinite(currentRevision) && openedRevision.current !== currentRevision;
           const routeId = isNewCustom ? routeDraft.trim() : target.entry.provider;
-          React.useEffect(() => {
-            if (namespaceId !== 'llm-pi-ai' || isNewCustom || !routeId) return;
-            const controller = new AbortController();
-            setReasoningLoads('loading');
-            void manager.readReasoningModels(routeId, controller.signal).then(catalog => {
-              if (controller.signal.aborted) return;
-              setReasoningCatalog(catalog);
-              setReasoningLoads(catalog ? 'ready' : 'unavailable');
-            });
-            return () => controller.abort();
-          }, [manager, namespaceId, isNewCustom, routeId, currentRevision, reasoningRetry]);
           const path = isNewCustom ? ['providers', routeId] : target.path ?? target.entry.settingsPath;
           const schemaRoot = namespace ? schema.rehydrate(namespace.schema) : undefined;
           const profileNode = namespace && path.length && routeId ? schema.nodeAtPath(schemaRoot, path) : undefined;
           const modelNode = namespace && path.length && routeId ? schema.nodeAtPath(schemaRoot, [...path, 'models']) : undefined;
+          const reasoningSchema = modelNode !== undefined
+            ? providerReasoningCapabilities(schema.nodeAtPath(modelNode, ['0', 'reasoningEfforts']), typeof openedProfile.api === 'string' ? openedProfile.api : isCustomRoute ? protocol : undefined)
+            : null;
           const keyNode = namespace && path.length && routeId ? schema.nodeAtPath(schemaRoot, [...path, 'apiKeyEnv']) : undefined;
           const baseNode = namespace && path.length && routeId ? schema.nodeAtPath(schemaRoot, [...path, 'baseURL']) : undefined;
           const displayNameNode = namespace && path.length && routeId ? schema.nodeAtPath(schemaRoot, [...path, 'displayName']) : undefined;
@@ -2662,7 +2536,6 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const [retryMode, setRetryMode] = React.useState(() => userRetryPolicy === undefined ? 'inherit' : typeof userRetryPolicy?.mode === 'string' ? userRetryPolicy.mode : inheritedRetryMode);
           const [retryTouched, setRetryTouched] = React.useState(false);
           const retryModeLabel = value => t(value === 'normal' ? 'providerManagerRetryNormal' : value === 'always' ? 'providerManagerRetryAlways' : value);
-          const reasoningSchema = modelNode === undefined ? null : providerReasoningCapabilities(schema.nodeAtPath(modelNode, ['0', 'reasoningEfforts']), typeof openedProfile.api === 'string' || isCustomRoute ? protocol : undefined);
           const modelValue = modelRows.map(providerModelDraftValue);
           const bundledCatalog = !isNewCustom && isBundledProviderCatalog(target.entry, path);
           const stockCatalog = bundledCatalog && isStockProviderCatalog(target.entry, path, openedProfile);
@@ -2707,67 +2580,9 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               urlValid = (url.protocol === 'http:' || url.protocol === 'https:') && Boolean(url.hostname) && !url.username && !url.password;
             } catch { urlValid = false; }
           }
-          const metadataFor = id => reasoningModels?.get(id);
-          const verifiedCapabilityFor = row => !endpointChanged && !protocolChanged && !isNewCustom && row.id === row.source.id
-            ? verifiedModelReasoningCapability(reasoningSchema, metadataFor(row.id)) : null;
-          const manualCapabilityFor = row => !useDefaultCatalog && !hasModelOverrides && (!isCustomRoute || urlText && urlValid)
-            && (row.id.trim() === row.source.id || row.source.reasoningEfforts === undefined)
-            ? manualModelReasoningCapability(reasoningSchema, {
-                id: row.id.trim(), namespace: namespaceId, declared: isCustomRoute, catalog: reasoningCatalog,
-                inheritedIds: inheritedCatalogIds, explicitApi: isCustomRoute ? protocol : openedProfile.api,
-                allowCatalogApi: !endpointChanged && !protocolChanged,
-                compat: { ...openedProfile.compat, ...row.source.compat },
-              }) : null;
-          const manualTargetFor = row => manualReasoningTarget(routeId, urlText, manualCapabilityFor(row), row.id);
-          const manualTargetChanged = row => !!row.manualReasoningTarget && row.manualReasoningTarget !== manualTargetFor(row);
-          const capabilityFor = row => manualTargetChanged(row) ? null : manualCapabilityFor(row) ?? verifiedCapabilityFor(row);
-          const implicitReasoning = catalogRouteUnchanged && openedUsesNative && useDefaultCatalog && !catalogChoiceTouched && target.configured;
-          const userOverrides = openedNamespace ? schema.getPath(openedNamespace.user, overridesPath) : undefined;
-          const inheritedOverrides = openedNamespace ? schema.getPath(openedNamespace.base, overridesPath) : undefined;
-          const nativeOverride = (dict, id) => dict && Object.hasOwn(dict, id) ? dict[id]?.reasoningEfforts : undefined;
-          const nativeRow = model => {
-            const user = nativeOverride(userOverrides, model.id);
-            const inherited = nativeOverride(inheritedOverrides, model.id);
-            const source = sameProviderReasoning(user, inherited) ? { id: model.id, name: model.name }
-              : { id: model.id, name: model.name, reasoningEfforts: user };
-            return reasoningDrafts.get(model.id) ?? providerModelDraftRow(source, `native:${model.id}`);
-          };
-          const nativeCapabilityFor = row => implicitReasoning && validCatalogModelId(row.id) && !['__proto__', 'constructor', 'prototype'].includes(row.id)
-            ? verifiedModelReasoningCapability(providerReasoningCapabilities(schema.nodeAtPath(schemaRoot, [...overridesPath, row.id, 'reasoningEfforts'])), metadataFor(row.id)) : null;
-          const shownReasoningModels = implicitReasoning && reasoningModels
-            ? [...reasoningModels.values()].filter(model => `${model.name} ${model.id}`.toLowerCase().includes(reasoningSearch.trim().toLowerCase())).slice(0, 80) : [];
-          const nativeReasoningRows = [...reasoningDrafts.values()];
-          const nativeReasoningOps = implicitReasoning
-            ? providerReasoningOverrideOperations(path, nativeReasoningRows, userOverrides, inheritedOverrides, openedProfile.modelOverrides) : [];
-          const nativeReasoningPending = nativeReasoningOps.length > 0 || !implicitReasoning && nativeReasoningRows.length > 0;
-          const nativeCanRestore = row => implicitReasoning && !!metadataFor(row.id)
-            && schema.nodeAtPath(schemaRoot, [...overridesPath, row.id, 'reasoningEfforts']) !== undefined
-            && nativeOverride(userOverrides, row.id) !== undefined;
-          const canRestore = row => !endpointChanged && !protocolChanged && !isNewCustom && !!reasoningSchema
-            && row.id === row.source.id && row.source.reasoningEfforts !== undefined;
-          const nativeReasoningIssue = providerReasoningIssue(nativeReasoningRows, nativeCapabilityFor, false, nativeCanRestore);
-          const touchedReasoningRows = [...nativeReasoningRows, ...modelRows.filter(row => row.reasoningTouched)];
-          const manualReasoningChanged = !useDefaultCatalog && modelRows.some(manualTargetChanged);
-          const reasoningRouteChanged = touchedReasoningRows.some(row => !row.manualReasoningTarget && (endpointChanged || protocolChanged
-            || (row.source.id !== row.id && !nativeReasoningRows.includes(row))));
-          const requiredReasoning = openedProfile.reasoning;
-          const dropsReasoningDefault = typeof requiredReasoning === 'string' && touchedReasoningRows.some(row => {
-            if (row.reasoningMode === 'disabled') return requiredReasoning !== 'off';
-            if (row.reasoningMode === 'custom') return !Object.hasOwn(row.reasoningEntries, requiredReasoning);
-            const inherited = nativeOverride(inheritedOverrides, row.id);
-            const levels = inherited === false ? [] : inherited && typeof inherited === 'object' ? Object.keys(inherited) : metadataFor(row.id)?.inheritedLevels;
-            return Array.isArray(levels) && (levels.length > 0 || requiredReasoning !== 'off') && !levels.includes(requiredReasoning);
-          });
-          const clearReasoningDrafts = () => {
-            setReasoningDrafts(new Map());
-            setModelRows(rows => rows.map(row => {
-              if (!row.reasoningTouched) return row;
-              const original = providerModelDraftRow(row.source, row.draftKey);
-              return { ...row, manualReasoningTarget: null, reasoningTouched: false, reasoningMode: original.reasoningMode, reasoningEntries: original.reasoningEntries };
-            }));
-          };
-          const modelIssue = useDefaultCatalog ? null : providerModelIssue(modelValue, isCustomRoute || bundledCatalog) ?? providerReasoningIssue(modelRows, capabilityFor, false, canRestore);
+          const modelIssue = useDefaultCatalog ? null : providerModelIssue(modelValue, isCustomRoute || bundledCatalog);
           const modelFailure = modelIssue?.kind ?? null;
+          const reasoningIssue = useDefaultCatalog ? null : providerReasoningIssue(modelRows, reasoningSchema);
           const customProtocolChoices = target.protocolChoices?.length ? target.protocolChoices : manager.protocolChoices(namespace);
           const protocolRequiresKey = isCustomRoute && protocol === 'google-generative-ai';
           const keyRequired = protocolRequiresKey && !keyDraft.trim() && target.credential?.configured !== true;
@@ -2775,10 +2590,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const inheritedRouteApi = namespace ? schema.getPath(namespace.base, [...path, 'api']) : undefined;
           const routeMetaNeedsConfirm = !isNewCustom && unknownCatalogModels.length > 0 && !protocolTouched && Boolean(protocol) && !hasUserRouteApi && inheritedRouteApi === undefined;
           let validationKey = null;
-          if (manualReasoningChanged) validationKey = 'providerManagerReasoningManualChanged';
-          else if (reasoningRouteChanged) validationKey = 'providerManagerReasoningRouteChanged';
-          else if (dropsReasoningDefault) validationKey = 'providerManagerReasoningKeepDefault';
-          else if (isNewCustom && !validProviderRouteId(routeId)) validationKey = 'providerManagerUiRouteIdInvalid';
+          if (isNewCustom && !validProviderRouteId(routeId)) validationKey = 'providerManagerUiRouteIdInvalid';
           else if (routeTaken) validationKey = 'providerManagerUiRouteIdTaken';
           else if (isCustomRoute && !urlText) validationKey = 'providerManagerUiBaseUrlInvalid';
           else if (!urlValid) validationKey = 'providerManagerUiBaseUrlInvalid';
@@ -2789,8 +2601,8 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           else if (modelFailure === 'duplicate') validationKey = 'providerManagerUiDuplicateModel';
           else if (modelFailure === 'capacity') validationKey = 'providerManagerUiModelCapacityInvalid';
           else if (modelFailure === 'modalities') validationKey = 'providerManagerUiModelModalitiesInvalid';
-           else if (modelFailure === 'reasoning' || nativeReasoningIssue) validationKey = 'providerManagerReasoningInvalid';
           else if (modelFailure) validationKey = 'providerManagerUiModelIdRequired';
+          else if (reasoningIssue) validationKey = reasoningIssue.key;
           else if (routeMetaNeedsConfirm && !routeMetaConfirmed) validationKey = 'providerManagerUnknownCatalogConfirmRequired';
           if (isCustomRoute && !customProtocolChoices.length) validationKey = 'providerManagerNoCustomNamespace';
           if (retryTouched && retryMode !== 'inherit' && !retryBranches.some(entry => entry.mode === retryMode)) validationKey = 'providerManagerRetryInvalid';
@@ -2798,7 +2610,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
           const canKey = !keylessNativeAuth && (keyNode !== undefined || credentialReferenceCommittedRef.current);
           const readOnly = !state.writable || state.status !== 'ready' || !liveNamespace;
           const profileDisabled = readOnly || busy || stale || profileCommitted;
-          const selectionBlocked = profileDisabled || discoveryBusy || retentionBusy || hasModelOverrides || nativeReasoningPending || !discoveryBaseline;
+          const selectionBlocked = profileDisabled || discoveryBusy || retentionBusy || hasModelOverrides || !discoveryBaseline;
           const savedCredential = target.credential?.configured === true;
           const credentialLabel = state.credentialError ? t('providerManagerCredentialUnknown') : t(savedCredential ? 'providerManagerCredentialConfigured' : 'providerManagerCredentialMissing');
           const keyRef = isNewCustom ? (routeId ? `${routeId.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY` : '') : initialKeyRef ?? `${routeId.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`;
@@ -2806,7 +2618,6 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             : failure === 'duplicate' ? 'providerManagerUiDuplicateModel'
               : failure === 'capacity' ? 'providerManagerUiModelCapacityInvalid'
                 : failure === 'modalities' ? 'providerManagerUiModelModalitiesInvalid'
-                  : failure === 'reasoning' ? 'providerManagerReasoningInvalid'
                      : failure ? 'providerManagerUiModelIdRequired' : null;
           React.useEffect(() => {
             backButtonRef.current?.focus({ preventScroll: true });
@@ -2863,7 +2674,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             }
           }
           async function addManualModel() {
-            if (profileDisabled || hasModelOverrides || nativeReasoningPending || retentionBusy) return;
+            if (profileDisabled || hasModelOverrides || retentionBusy) return;
             const sources = useDefaultCatalog ? await readInheritedSources() : null;
             if (useDefaultCatalog && !sources) return;
             const inheritedBase = sources?.map(makeModelDraft);
@@ -2876,7 +2687,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
             revealModel(row);
           }
           async function customizeCatalog() {
-            if (profileDisabled || hasModelOverrides || nativeReasoningPending || retentionBusy) return;
+            if (profileDisabled || hasModelOverrides || retentionBusy) return;
             const sources = await readInheritedSources();
             if (!sources) return;
             const rows = sources.map(makeModelDraft);
@@ -3030,7 +2841,6 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                   if (bundledCatalog && target.useDefaultCatalog && !inheritedSources) { setFormError('providerManagerCatalogRetainFailed'); return; }
                   addFieldOperation(ops, 'models', nextModels, true);
                 }
-                if (implicitReasoning && !shouldSetModels) ops.push(...nativeReasoningOps);
                 if (baseTouched) addFieldOperation(ops, 'baseURL', urlText || undefined, true);
                 if (shouldSetModels && unknownCatalogModels.length && routeMetaConfirmed) {
                   const hasUserApi = namespace ? schema.hasPath(namespace.user, [...path, 'api']) : false;
@@ -3060,19 +2870,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                 const addedIds = bundledCatalog && !hasModelOverrides ? addedProviderModelIds(ops, [...path, 'models'], priorModels) : [];
                 const catalogTarget = addedIds.length ? { provider: routeId, modelIds: addedIds } : undefined;
                 const revision = openedRevision.current;
-                const write = async () => {
-                  // Run after any catalog preparation so installed/injected metadata wins.
-                  const stockEffort = catalogRouteUnchanged && AUTO_EFFORT_ROUTES.includes(routeId) && !baseTouched
-                    && (routeId !== 'openai-codex' || openedProfile.apiKeyEnv === undefined && !typedKey)
-                    && !ops.some(op => op.path.length === path.length + 1 && ['api', 'baseURL', 'headers'].includes(op.path.at(-1)));
-                  const allowAdaptive = routeId === 'anthropic' && modelNode !== undefined
-                    && schema.nodeAtPath(modelNode, ['0', 'compat', 'forceAdaptiveThinking'])?.type === 'boolean';
-                  const writeOps = stockEffort && addedIds.length
-                    ? await withModelEffortDefaults(ops, [...path, 'models'], addedIds, modelRows, reasoningSchema, requiredReasoning,
-                      () => manager.readModelEffortDefaults(routeId), allowAdaptive)
-                    : ops;
-                  return manager.writeSettings(namespaceId, writeOps, revision, catalogTarget);
-                };
+                const write = async () => manager.writeSettings(namespaceId, ops, revision, catalogTarget);
                 const result = canPrepareCatalog && addedIds.length
                   ? await writeProviderWithCatalog(write, manager.prepareModels, routeId, addedIds, retainedModelIds)
                   : await write();
@@ -3108,10 +2906,10 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
               setBusy(false);
             }
           }
-          const hasChanges = nativeReasoningPending || isNewCustom || baseTouched || displayTouched || protocolTouched || modelsTouched || catalogChoiceTouched || retryTouched || keyDraft.trim().length > 0;
+          const hasChanges = isNewCustom || baseTouched || displayTouched || protocolTouched || modelsTouched || catalogChoiceTouched || retryTouched || keyDraft.trim().length > 0;
           const wasDefault = !isNewCustom && target.useDefaultCatalog === true;
           const initialRetryMode = userRetryPolicy === undefined ? 'inherit' : typeof userRetryPolicy?.mode === 'string' ? userRetryPolicy.mode : inheritedRetryMode;
-          const dirty = keyDraft.length > 0 || !profileCommitted && (nativeReasoningPending ||
+          const dirty = keyDraft.length > 0 || !profileCommitted && (
             isNewCustom && routeDraft.length > 0 || baseURL !== initialBaseURL
             || displayName !== (openedProfile.displayName ?? '') || protocol !== (openedProfile.api ?? target.protocolChoices?.[0] ?? '')
             || retryMode !== initialRetryMode || useDefaultCatalog !== wasDefault
@@ -3170,42 +2968,9 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                  retryMode !== 'inherit' && !retryBranches.some(entry => entry.mode === retryMode) ? h('option', { value: retryMode, disabled: true }, t('providerManagerRetryCurrent')) : null)) : null,
              retryMode === 'always' || retryMode === 'inherit' && inheritedRetryMode === 'always' ? h('p', { className: 'pq-manager-note' }, t('providerManagerRetryAlwaysHint')) : null,
             !isCustomRoute && typeof target.entry.defaultBaseURL === 'string' && !baseURL ? h('p', { className: 'pq-manager-note' }, t('providerManagerAdvanced')) : null),
-            manualReasoningChanged || reasoningRouteChanged || dropsReasoningDefault ? h('div', { className: 'pq-manager-error', role: 'alert' },
-               h('p', null, manualReasoningChanged ? t('providerManagerReasoningManualChanged') : reasoningRouteChanged ? t('providerManagerReasoningRouteChanged') : `${t('providerManagerReasoningKeepDefault')} · ${requiredReasoning}`),
-               h('button', { type: 'button', className: 'pq-button', disabled: editorDisabled, onClick: clearReasoningDrafts }, t('providerManagerReasoningDiscard'))) : null,
-             reasoningLoads === 'unavailable' ? h('div', { className: 'pq-manager-note', role: 'status' }, t('providerManagerReasoningReadOnly'), ' ',
-               h('button', { type: 'button', className: 'pq-button', disabled: busy, onClick: () => setReasoningRetry(value => value + 1) }, t('providerManagerRetryDiscovery'))) : null,
-             implicitReasoning ? h('details', { className: 'pq-manager-connection pq-native-reasoning' },
-               h('summary', null, t('providerManagerReasoningCatalog')),
-               h('p', { className: 'pq-manager-note' }, t('providerManagerReasoningCatalogHelp')),
-               nativeReasoningIssue ? h('p', { className: 'pq-manager-error', role: 'alert' },
-                 `${nativeReasoningRows[nativeReasoningIssue.index].id} · ${t('providerManagerReasoningInvalid')}`) : null,
-               reasoningLoads === 'loading' ? h('p', { className: 'pq-manager-note', role: 'status' }, t('loading'))
-                 : !reasoningModels ? h('p', { className: 'pq-manager-note', role: 'status' }, t('providerManagerReasoningUnconfirmed')) : h(React.Fragment, null,
-                   h('input', { type: 'search', className: 'pq-settings-input', value: reasoningSearch, maxLength: 200,
-                     'aria-label': t('providerManagerModelSearch'), placeholder: t('providerManagerModelSearch'), onChange: event => setReasoningSearch(event.target.value.slice(0, 200)) }),
-                   !shownReasoningModels.length ? h('p', { className: 'pq-manager-note', role: 'status' }, t('providerManagerModelSearchEmpty')) : null,
-                   reasoningModels.size > 80 ? h('p', { className: 'pq-manager-note' }, t('providerManagerReasoningSearchMore')) : null,
-                   ...shownReasoningModels.map((model, index) => {
-                     const row = nativeRow(model);
-                     const capability = nativeCapabilityFor(row);
-                     const inherited = nativeOverride(inheritedOverrides, model.id) === undefined ? model.inheritedLevels : null;
-                     const shown = row.reasoningTouched ? row.reasoningMode === 'custom' ? Object.keys(row.reasoningEntries)
-                       : row.reasoningMode === 'disabled' ? [] : inherited : model.effectiveLevels ?? (row.reasoningMode === 'inherit' ? inherited : null);
-                     return h('details', { key: model.id, className: 'pq-manager-connection' },
-                       h('summary', null, model.name || model.id, ' · ', shown?.length ? shown.join(' · ')
-                         : t(shown ? 'providerManagerReasoningNone' : 'providerManagerReasoningUnconfirmed')),
-                       h(ProviderModelReasoning, { row, metadata: { ...model, inheritedLevels: inherited }, capability, canRestore: nativeCanRestore(row), disabled: editorDisabled,
-                         helpId: `${modelEditorId}-native-reasoning-${index}-help`,
-                         onChange: values => setReasoningDrafts(current => {
-                           const next = new Map(current);
-                           next.set(model.id, { ...(next.get(model.id) ?? row), ...values });
-                           return next;
-                         }) }));
-                   }))) : null,
              modelNode !== undefined ? h('section', { className: 'pq-manager-model-section', 'aria-label': t('providerManagerModels') },
               h('div', { className: 'pq-manager-model-heading' }, h('div', null, h('h4', null, t('providerManagerModels'), useDefaultCatalog && !inheritedSources ? null : h('span', { className: 'pq-manager-model-count' }, ` · ${shownModelRows.length}`)), hasInheritedCatalog || hasUserCatalog ? h('span', { className: 'pq-manager-note' }, t(useDefaultCatalog ? 'providerManagerCatalogInherited' : 'providerManagerCatalogCustomized')) : null),
-                h('div', { className: 'pq-manager-catalog-actions' }, hasInheritedCatalog ? h('button', { type: 'button', className: 'pq-manager-link', disabled: editorDisabled || (useDefaultCatalog && (hasModelOverrides || nativeReasoningPending)), onClick: useDefaultCatalog ? () => { void customizeCatalog(); } : restoreCatalog }, t(useDefaultCatalog ? 'providerManagerCustomizeModels' : 'providerManagerRestoreModels')) : null, h('button', { type: 'button', className: 'pq-manager-link', ref: fetchModelsButtonRef, 'aria-describedby': `${discoveryTitleId}-help`, disabled: editorDisabled || discoveryBusy || !namespace, onClick: () => { void discover(); } }, t(discoveryBusy ? 'providerManagerUiDiscovering' : 'providerManagerFetchModels')))),
+                h('div', { className: 'pq-manager-catalog-actions' }, hasInheritedCatalog ? h('button', { type: 'button', className: 'pq-manager-link', disabled: editorDisabled || (useDefaultCatalog && (hasModelOverrides)), onClick: useDefaultCatalog ? () => { void customizeCatalog(); } : restoreCatalog }, t(useDefaultCatalog ? 'providerManagerCustomizeModels' : 'providerManagerRestoreModels')) : null, h('button', { type: 'button', className: 'pq-manager-link', ref: fetchModelsButtonRef, 'aria-describedby': `${discoveryTitleId}-help`, disabled: editorDisabled || discoveryBusy || !namespace, onClick: () => { void discover(); } }, t(discoveryBusy ? 'providerManagerUiDiscovering' : 'providerManagerFetchModels')))),
               h('p', { id: `${discoveryTitleId}-help`, className: 'pq-manager-note' }, t('providerManagerUiDiscoveryHelp')),
               hasModelOverrides ? h('p', { className: 'pq-manager-note', role: 'status' }, t('providerManagerModelOverridesBlock')) : null,
               !discoveryOpen ? retentionNotice : null,
@@ -3216,7 +2981,7 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                   h('input', { type: 'checkbox', checked: routeMetaConfirmed, disabled: editorDisabled, onChange: event => { setRouteMetaConfirmed(event.target.checked); setFormError(null); } }),
                   t('providerManagerUnknownCatalogConfirm')) : null,
                 routeMetaNeedsConfirm && !routeMetaConfirmed ? h('p', { className: 'pq-manager-error', role: 'alert' }, t('providerManagerUnknownCatalogConfirmRequired')) : null) : null,
-              modelFailure ? h('div', { className: 'pq-manager-model-error' }, h('p', { id: modelIssue?.index !== undefined ? 'pq-model-validation-error' : undefined, className: 'pq-manager-error', role: 'alert' }, t(modelErrorKey(modelFailure))), modelIssue?.index !== undefined ? h('button', { type: 'button', className: 'pq-button', onClick: () => revealModel(modelRows[modelIssue.index], modelIssue.field) }, t('providerManagerModelLocateError')) : null) : null,
+              modelFailure || reasoningIssue ? h('div', { className: 'pq-manager-model-error' }, h('p', { id: modelIssue?.index !== undefined ? 'pq-model-validation-error' : undefined, className: 'pq-manager-error', role: 'alert' }, t(modelFailure ? modelErrorKey(modelFailure) : reasoningIssue.key)), modelIssue?.index !== undefined ? h('button', { type: 'button', className: 'pq-button', onClick: () => revealModel(modelRows[modelIssue.index], modelIssue.field) }, t('providerManagerModelLocateError')) : null) : null,
                shownModelRows.length > 5 || modelQuery ? h('div', { className: 'pq-manager-model-toolbar' },
                  h('label', { className: 'pq-manager-filter' }, h('span', { className: 'pq-sr-only' }, t('providerManagerModelSearch')),
                    h('input', { ref: modelSearchRef, type: 'search', value: modelQuery, maxLength: 200, autoComplete: 'off', placeholder: t('providerManagerModelSearch'), onChange: event => setModelQuery(event.target.value.slice(0, 200)) })),
@@ -3256,13 +3021,14 @@ providerManagerSavedModelUnlisted: 'Configuration saved, but some new models cou
                            const modalities = event.target.checked ? [...new Set([...row.modalities, modality])] : row.modalities.filter(value => value !== modality);
                            updateModel(index, { modalities, inputTouched: true });
                          } }), h('span', null, t(`providerManagerUiInput${modality[0].toUpperCase()}${modality.slice(1)}`))))),
-                      reasoningSchema ? h(ProviderModelReasoning, { row, metadata: metadataFor(row.id), capability: capabilityFor(row), canRestore: canRestore(row), helpId: `${advancedId}-reasoning-help`, fieldRef, invalid, describedBy, onChange: values => {
-                        if (!manualTargetChanged(row)) updateModel(index, { ...values, manualReasoningTarget: manualTargetFor(row) });
-                      } }) : null));
+                      reasoningSchema && !useDefaultCatalog ? h(ProviderModelReasoning, {
+                        row, capability: reasoningSchema, idPrefix: `${advancedId}-reasoning`, disabled,
+                        onChange: values => updateModel(index, values),
+                      }) : null));
                })) : h('p', { className: 'pq-manager-note', role: 'status' }, modelQuery ? t('providerManagerModelSearchEmpty') : useDefaultCatalog ? t('providerManagerUiDefaultCatalogNote') : t('providerManagerUiNoModelsYet')),
                modelDraftNotice ? h('p', { className: 'pq-manager-note', role: 'status' }, t(modelDraftNotice)) : null,
                modelOrderAnnouncement ? h('p', { className: 'pq-sr-only', role: 'status' }, modelOrderAnnouncement) : null,
-              h('button', { type: 'button', className: 'pq-button', ref: addModelButtonRef, disabled: editorDisabled || hasModelOverrides || nativeReasoningPending, onClick: () => { void addManualModel(); } }, h(ProviderModelIcon, { name: 'plus' }), t('providerManagerAddModel'))) : h('p', { className: 'pq-manager-note' }, t('providerManagerAdvanced')),
+              h('button', { type: 'button', className: 'pq-button', ref: addModelButtonRef, disabled: editorDisabled || hasModelOverrides, onClick: () => { void addManualModel(); } }, h(ProviderModelIcon, { name: 'plus' }), t('providerManagerAddModel'))) : h('p', { className: 'pq-manager-note' }, t('providerManagerAdvanced')),
              ),
             formError ? h('div', { ref: formErrorRef, className: 'pq-manager-save-error', role: 'alert', tabIndex: -1 },
               h('p', null, t(formError)),

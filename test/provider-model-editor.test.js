@@ -6,8 +6,8 @@ import vm from 'node:vm';
 const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
 const pureBlock = source.split('// BEGIN PURE LAYOUT')[1]?.split('// END PURE LAYOUT')[0];
 assert.ok(pureBlock, 'production model draft helpers must remain pure and testable');
-const { providerModelDraftRow, providerModelDraftValue, filterProviderModelDraftRows, moveProviderModelDraftRow, providerModelIssue } = vm.runInNewContext(
-  `${pureBlock}\n({providerModelDraftRow,providerModelDraftValue,filterProviderModelDraftRows,moveProviderModelDraftRow,providerModelIssue})`,
+const { providerModelDraftRow, providerModelDraftValue, filterProviderModelDraftRows, moveProviderModelDraftRow, providerModelIssue, providerReasoningCapabilities, reasoningEntriesIssue, providerReasoningIssue } = vm.runInNewContext(
+  `${pureBlock}\n({providerModelDraftRow,providerModelDraftValue,filterProviderModelDraftRows,moveProviderModelDraftRow,providerModelIssue,providerReasoningCapabilities,reasoningEntriesIssue,providerReasoningIssue})`,
   { URL },
 );
 const normalized = value => JSON.parse(JSON.stringify(value));
@@ -56,29 +56,60 @@ test('untouched input metadata is preserved even when draft checkboxes recognize
   assert.deepEqual(model.input, ['text', 'future-modality', 'image']);
 });
 
-test('saving a mapped explicit model does not rewrite reasoning on unedited or unverified sibling models', () => {
+test('saving an edited model preserves existing reasoning levels verbatim', () => {
   const sources = [
-    { id: 'edited', input: ['text'], compat: { supportsStore: false } },
+    { id: 'edited', input: ['text'], compat: { supportsStore: false }, reasoningEfforts: { low: 'low', high: ' vendor-high ' } },
     { id: 'future', reasoningEfforts: { futureLevel: ' vendor-wire ' }, maxTokens: 1000 },
     { id: 'disabled', reasoningEfforts: false },
     { id: 'inherited' },
   ];
   const rows = sources.map((model, index) => providerModelDraftRow(model, `draft-${index}`));
-  const values = [
-    { ...rows[0], reasoningMode: 'custom', reasoningEntries: { off: null, high: '  vendor-high  ' }, reasoningTouched: true },
-    { ...rows[1], name: 'Edited name only', nameTouched: true },
-    ...rows.slice(2),
-  ].map(providerModelDraftValue);
-  assert.deepEqual(normalized(values), [
-    { ...sources[0], reasoningEfforts: { off: null, high: 'vendor-high' } },
-    { ...sources[1], name: 'Edited name only' },
-    ...sources.slice(2),
-  ]);
-  assert.equal(values[1].reasoningEfforts, sources[1].reasoningEfforts, 'untouched mapping must not be normalized');
-  assert.equal(Object.hasOwn(values[3], 'reasoningEfforts'), false);
-  for (const value of values) {
-    for (const field of ['draftKey', 'reasoningMode', 'reasoningEntries', 'reasoningTouched']) assert.equal(Object.hasOwn(value, field), false, field);
+  rows[1].name = 'Edited name only';
+  rows[1].nameTouched = true;
+  const values = rows.map(providerModelDraftValue);
+  assert.deepEqual(normalized(values), [sources[0], { ...sources[1], name: 'Edited name only' }, ...sources.slice(2)]);
+  for (let index = 0; index < sources.length; index++) {
+    if (Object.hasOwn(sources[index], 'reasoningEfforts')) assert.equal(values[index].reasoningEfforts, sources[index].reasoningEfforts, 'existing level edits must be passed through untouched');
+    else assert.equal(Object.hasOwn(values[index], 'reasoningEfforts'), false);
+    assert.equal(Object.hasOwn(values[index], 'draftKey'), false);
   }
+});
+
+test('draft reasoning mirrors the official switch and preserves untouched explicit values', () => {
+  const model = { id: 'm', reasoningEfforts: { low: 'low', high: 'vendor-high' } };
+  const row = providerModelDraftRow(model, 'draft-reasoning');
+  assert.equal(row.reasoningMode, 'custom');
+  assert.deepEqual(normalized(row.reasoningEntries), { low: 'low', high: 'vendor-high' });
+  assert.deepEqual(normalized(providerModelDraftValue(row)), { id: 'm', reasoningEfforts: { low: 'low', high: 'vendor-high' } });
+  assert.deepEqual(normalized(providerModelDraftValue({ ...row, reasoningMode: 'inherit', reasoningEntries: {}, reasoningTouched: true })), { id: 'm' });
+  const inherited = providerModelDraftRow({ id: 'm', reasoningEfforts: false }, 'draft-inherited');
+  assert.equal(inherited.reasoningMode, 'inherit');
+  assert.deepEqual(normalized(inherited.reasoningEntries), {});
+  assert.deepEqual(normalized(providerModelDraftValue(inherited)), { id: 'm', reasoningEfforts: false });
+  assert.deepEqual(normalized(providerModelDraftValue({ ...inherited, reasoningMode: 'custom', reasoningEntries: { low: 'low', medium: 'medium', high: 'high' }, reasoningTouched: true })),
+    { id: 'm', reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' } });
+});
+
+test('reasoning options follow the DSH schema, Gemini limits and official validity rules', () => {
+  const shape = levels => ({ type: 'union', list: [
+    { type: 'const', value: false },
+    { type: 'dict', sKey: { type: 'union', list: levels.map(value => ({ type: 'const', value })) }, inner: { type: 'union', list: [{ type: 'string' }, { type: 'const', value: null }] } },
+  ] });
+  const all = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const standard = providerReasoningCapabilities(shape(all));
+  assert.deepEqual(normalized(standard), { levels: all, levelsOnly: false });
+  const gemini = providerReasoningCapabilities(shape(all), 'google-generative-ai');
+  assert.deepEqual(normalized(gemini), { levels: ['minimal', 'low', 'medium', 'high', 'xhigh'], levelsOnly: true });
+  assert.equal(providerReasoningCapabilities(undefined), null);
+  assert.equal(reasoningEntriesIssue([['low', 'low'], ['high', 'high']], standard), null);
+  assert.equal(reasoningEntriesIssue([['off', null]], standard), 'providerManagerReasoningNeedsLevel');
+  assert.equal(reasoningEntriesIssue([['off', null], ['high', '']], standard), 'providerManagerReasoningValueRequired');
+  assert.equal(reasoningEntriesIssue([['low', 'vendor-low']], standard), null);
+  assert.equal(reasoningEntriesIssue([['low', 'low']], gemini), null);
+  assert.equal(reasoningEntriesIssue([['low', 'vendor-low']], gemini), 'providerManagerReasoningLevelsOnly');
+  assert.equal(reasoningEntriesIssue([['max', 'max']], gemini), 'providerManagerReasoningLevelsOnly');
+  assert.equal(providerReasoningIssue([{ reasoningMode: 'inherit', reasoningEntries: {} }], standard), null);
+  assert.deepEqual(normalized(providerReasoningIssue([{ reasoningMode: 'custom', reasoningEntries: { off: null } }], standard)), { kind: 'reasoning', index: 0, key: 'providerManagerReasoningNeedsLevel' });
 });
 
 test('edited known fields are trimmed/converted while unrelated metadata and original drafts stay intact', () => {

@@ -165,7 +165,7 @@ test('the modal uses one editable selection and does not persist settings on App
   assert.ok(editor.includes('discoveryOpen ? h(ProviderDiscoveryDialog,'));
   assert.ok(editor.includes('onDismiss: closeDiscovery'));
   assert.ok(editor.includes('checked: selectedCandidates.has(model.id), disabled: selectionBlocked'));
-  assert.ok(editor.includes('const selectionBlocked = profileDisabled || discoveryBusy || retentionBusy || hasModelOverrides || nativeReasoningPending || !discoveryBaseline'));
+  assert.ok(editor.includes('const selectionBlocked = profileDisabled || discoveryBusy || retentionBusy || hasModelOverrides || !discoveryBaseline'));
   assert.ok(editor.includes("t('providerManagerDiscoveryNotReturned')"));
   assert.ok(editor.includes("onClick: applyDiscoverySelection"));
   assert.doesNotMatch(editor, /[Ss]hortlist|only selected models|只使用所选模型/);
@@ -186,7 +186,7 @@ test('Google discovery checks current defaults, including those the live listing
 
 function selectionFixture(overrides = {}) {
   const discoveryBaseline = Object.freeze([
-    { id: 'gemini-kept', contextWindow: '1234', draftKey: 'keep', reasoningTouched: true },
+    { id: 'gemini-kept', contextWindow: '1234', draftKey: 'keep' },
     { id: 'gemini-remove', draftKey: 'remove' }, { id: '', draftKey: 'unsaved' },
     { id: 'gemini-existing-only', draftKey: 'current' },
   ]);
